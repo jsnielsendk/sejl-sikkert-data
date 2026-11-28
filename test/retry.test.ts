@@ -86,6 +86,44 @@ describe('DMI retry', () => {
     expect(MAX_RETRY_AFTER_MS).toBe(120_000);
   });
 
+  it('raises a short Retry-After to the DMI pause', async () => {
+    const waited: number[] = [];
+    const seen = stats();
+    const result = await fetchJson({
+      url: 'https://opendataapi.dmi.dk/retry-after-zero',
+      stats: seen,
+      sleep: async (ms) => {
+        waited.push(ms);
+      },
+      http: async () => ({
+        status: seen.calls === 1 ? 429 : 200,
+        body: new TextEncoder().encode('{}'),
+        headers: { get: (name) => (name.toLowerCase() === 'retry-after' ? '0' : null) },
+      }),
+    });
+    expect(result.status).toBe(200);
+    expect(waited).toEqual([REQUEST_PAUSE_MS]);
+    expect(retryDelayMs(0, { get: () => '1' })).toBe(REQUEST_PAUSE_MS);
+  });
+
+  it('stops after exactly six calls when jitter is zero', async () => {
+    const sleeps: number[] = [];
+    const seen = stats();
+    const busy = await fetchJson({
+      url: 'https://opendataapi.dmi.dk/example-zero-jitter',
+      stats: seen,
+      random: () => 0,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      http: async () => jsonResponse(429, { message: 'busy' }),
+    });
+    expect(busy.status).toBe(429);
+    expect(sleeps).toEqual([10_000, 20_000, 40_000, 60_000, 60_000]);
+    expect(sleeps.reduce((sum, ms) => sum + ms, 0)).toBeLessThan(MAX_RETRY_BUDGET_MS);
+    expect(seen.calls).toBe(6);
+  });
+
   it('uses exponential jitter without Retry-After and stops at the budget', async () => {
     expect(retryDelayMs(0, undefined, () => 0)).toBe(RETRY_BASE_MS / 2);
     expect(retryDelayMs(0, undefined, () => 1)).toBe(RETRY_BASE_MS);

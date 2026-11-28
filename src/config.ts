@@ -62,6 +62,8 @@ export const MAX_RETRY_AFTER_MS = 120_000;
 /**
  * Sum of retry waits for a single URL. Stops the loop before one tile can
  * sit until the 30 minute job timeout.
+ * The calls themselves are not counted: up to 6 requests can each take the
+ * 90 second defaultHttp timeout on top of this budget.
  */
 export const MAX_RETRY_BUDGET_MS = 360_000;
 

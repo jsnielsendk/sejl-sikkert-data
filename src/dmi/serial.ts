@@ -35,7 +35,7 @@ function capRetry(ms: number): number {
 
 /**
  * Wait after attempt `attempt` (0 is the first failure).
- * A Retry-After header is used as given, then capped.
+ * A Retry-After header is raised to at least the DMI pause, then capped.
  * Without one, the wait is exponential from RETRY_BASE_MS with jitter in the upper half.
  */
 export function retryDelayMs(
@@ -48,11 +48,11 @@ export function retryDelayMs(
   if (header !== '') {
     const seconds = Number(header);
     if (Number.isFinite(seconds) && seconds >= 0) {
-      return capRetry(Math.round(seconds * 1000));
+      return capRetry(Math.max(REQUEST_PAUSE_MS, Math.round(seconds * 1000)));
     }
     const when = Date.parse(header);
     if (!Number.isNaN(when)) {
-      return capRetry(when - nowMs);
+      return capRetry(Math.max(REQUEST_PAUSE_MS, when - nowMs));
     }
   }
   const exponential = Math.min(MAX_RETRY_AFTER_MS, RETRY_BASE_MS * 2 ** attempt);
