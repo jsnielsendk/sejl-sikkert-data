@@ -33,6 +33,8 @@ export async function main(
         bytes: report.bytes,
         kib: Math.round(kib * 10) / 10,
         saw429: report.saw429,
+        reused: report.reused,
+        omitted: report.omitted,
       }),
     );
     return 0;

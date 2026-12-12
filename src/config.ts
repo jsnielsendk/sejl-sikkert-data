@@ -32,6 +32,25 @@ export const DKSS_NSBS_COLLECTION = 'dkss_nsbs';
 
 export const FORMAT_VERSION = '1';
 
+export const PAGES_BASE_URL = 'https://jsnielsendk.github.io/sejl-sikkert-data/';
+
+export const PAGES_MANIFEST_URL = `${PAGES_BASE_URL}manifest.json`;
+
+/** Comma-separated tile ids whose DMI cubes must answer HTTP 429. Proof only. */
+export const FORCE_429_ENV = 'FORCE_DMI_429_TILES';
+
+const FORCED_TILE_ID = /^r\d+c\d+$/;
+
+export function forced429TileIds(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+  const raw = env[FORCE_429_ENV] ?? '';
+  return new Set(
+    raw
+      .split(',')
+      .map((item) => item.trim())
+      .filter((item) => FORCED_TILE_ID.test(item)),
+  );
+}
+
 export const DATA_ATTRIBUTION = 'Kilde: DMI (Danmarks Meteorologiske Institut), bearbejdet';
 export const DATA_LICENSE = 'CC BY 4.0';
 export const DATA_LICENSE_URL = 'https://creativecommons.org/licenses/by/4.0/';

@@ -16,7 +16,11 @@ describe('GitHub workflows', () => {
     expect(text).toContain("cron: '17 1-23/3 * * *'");
     expect(text).toContain('scripts/buildDecision.ts');
     expect(text).toContain('trigger/build.txt');
-    expect(text).toContain('ref: main');
+    expect(text).toContain("&& github.sha || 'main'");
+    expect(text).toContain('force_429_tiles:');
+    expect(text).toContain('FORCE_DMI_429_TILES:');
+    expect(text).toContain('pages-data-proof');
+    expect(text).toContain("needs.build.outputs.proof != 'true'");
     expect(text).toContain("github.event.inputs.force != 'true'");
     expect(text).toContain('force:');
     expect(readFileSync(path.join(root, 'scripts', 'buildDecision.ts'), 'utf8')).toContain(
@@ -34,7 +38,7 @@ describe('GitHub workflows', () => {
     const deployAt = text.indexOf('\n  deploy:');
     const closeJobAt = text.indexOf('\n  close-issue:');
     expect(text.slice(0, jobsAt)).not.toContain('pages-data');
-    expect(text.slice(buildJobAt, deployAt)).toContain('group: pages-data');
+    expect(text.slice(buildJobAt, deployAt)).toContain("'pages-data'");
     expect(text.slice(deployAt, closeJobAt)).toContain('group: pages-data');
     expect(text.slice(closeJobAt)).not.toContain('pages-data');
     expect(text).toContain('cancel-in-progress: false');
@@ -74,5 +78,29 @@ describe('GitHub workflows', () => {
     const jobAt = text.indexOf('commit:');
     expect(writeAt).toBeGreaterThan(jobAt);
     expect(text.slice(0, jobAt)).not.toContain('contents: write');
+  });
+
+  it('checks the published model run every hour and alarms with the built-in token', () => {
+    const text = workflow('pages-watchdog.yml');
+    const script = readFileSync(path.join(root, 'scripts', 'watchdog.ts'), 'utf8');
+    expect(text).toContain("cron: '7 * * * *'");
+    expect(text).toContain('workflow_dispatch:');
+    expect(text).toContain('stale-test');
+    expect(text).toContain('WATCHDOG_SCENARIO');
+    expect(text).toContain('github.token');
+    expect(text).toContain('actions: write');
+    expect(text).toContain('issues: write');
+    expect(text).toContain('Cloudflare Cron');
+    expect(text).toContain('15 January 2027');
+    expect(text).not.toContain('secrets.');
+    expect(text).not.toContain('pull_request_target');
+    expect(script).toContain('Pages-data ældre end 6 t');
+    expect(script).toContain('pages-stale');
+    expect(script).toContain("inputs: { force: 'true' }");
+    const liveAt = text.indexOf('\n  live:');
+    const staleAt = text.indexOf('\n  stale-test:');
+    expect(staleAt).toBeGreaterThan(0);
+    expect(text.slice(staleAt, liveAt)).not.toContain('actions: write');
+    expect(text.slice(liveAt)).toContain('actions: write');
   });
 });

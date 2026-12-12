@@ -36,7 +36,8 @@ describe('failed build', () => {
     expect(existsSync(path.join(outDir, 'manifest.json'))).toBe(false);
     expect(existsSync(`${path.resolve(outDir)}.partial`)).toBe(false);
     const cubes = calls.filter((url) => url.includes('/cube')).length;
-    expect(cubes).toBeGreaterThanOrEqual(5);
-    expect(cubes).toBeLessThanOrEqual(MAX_ATTEMPTS);
+    // Wind and current each retry. One tile of either kind is not enough to publish.
+    expect(cubes).toBeGreaterThanOrEqual(10);
+    expect(cubes).toBeLessThanOrEqual(MAX_ATTEMPTS * 2);
   });
 });

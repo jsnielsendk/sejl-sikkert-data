@@ -1,7 +1,7 @@
 /**
  * Serial DMI HTTP. Requests run one at a time with a pause between them.
- * 429 and 5xx retry with Retry-After, or with exponential backoff and jitter.
- * One URL stops at MAX_ATTEMPTS or when the retry budget is spent.
+ * 429 and 5xx retry at least three times, with Retry-After or exponential backoff.
+ * Each attempt is logged. One URL stops at MAX_ATTEMPTS or when the retry budget is spent.
  */
 
 import {
@@ -61,6 +61,37 @@ export function retryDelayMs(
   return low + Math.floor(unit * (exponential - low));
 }
 
+function defaultDmiLog(line: string): void {
+  if (process.env.VITEST === 'true') {
+    return;
+  }
+  console.error(line);
+}
+
+function attemptLog(input: {
+  log: (line: string) => void;
+  attempt: number;
+  status: number;
+  url: string;
+  retryInMs?: number;
+  stop?: 'budget';
+  error?: unknown;
+}): void {
+  const parts = [`DMI attempt ${input.attempt + 1}/${MAX_ATTEMPTS}`, `status=${input.status}`];
+  if (input.retryInMs !== undefined) {
+    parts.push(`retryInMs=${input.retryInMs}`);
+  }
+  if (input.stop) {
+    parts.push(`stop=${input.stop}`);
+  }
+  if (input.error !== undefined) {
+    const message = input.error instanceof Error ? input.error.message : String(input.error);
+    parts.push(`error=${message}`);
+  }
+  parts.push(`url=${input.url}`);
+  input.log(parts.join(' '));
+}
+
 function decodeJson(body: Uint8Array): unknown | null {
   if (body.byteLength === 0) {
     return null;
@@ -79,15 +110,19 @@ export async function fetchJson(input: {
   stats: FetchStats;
   random?: () => number;
   nowMs?: () => number;
+  log?: (line: string) => void;
 }): Promise<{ status: number; json: unknown | null }> {
   const random = input.random ?? Math.random;
   const nowMs = input.nowMs ?? Date.now;
+  const log = input.log ?? defaultDmiLog;
   let lastStatus = 0;
   let lastJson: unknown = null;
   let lastHeaders: DmiResponse['headers'];
+  let lastError: unknown;
   let spent = 0;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     input.stats.calls += 1;
+    lastError = undefined;
     try {
       const response = await input.http(input.url);
       if (response.status === 429) {
@@ -97,24 +132,33 @@ export async function fetchJson(input: {
       lastJson = decodeJson(response.body);
       lastHeaders = response.headers;
       if (!isRetryableStatus(response.status)) {
+        if (attempt > 0) {
+          attemptLog({ log, attempt, status: lastStatus, url: input.url });
+        }
         return { status: lastStatus, json: lastJson };
       }
     } catch (error) {
       lastStatus = 0;
       lastJson = null;
       lastHeaders = undefined;
+      lastError = error;
       if (attempt >= MAX_ATTEMPTS - 1) {
+        attemptLog({ log, attempt, status: 0, url: input.url, error });
         throw error;
       }
     }
+    const detail = { log, attempt, status: lastStatus, url: input.url, error: lastError };
     if (attempt >= MAX_ATTEMPTS - 1) {
+      attemptLog(detail);
       break;
     }
     const delay = retryDelayMs(attempt, lastHeaders, random, nowMs());
     if (spent + delay > MAX_RETRY_BUDGET_MS) {
+      attemptLog({ ...detail, stop: 'budget' });
       break;
     }
     spent += delay;
+    attemptLog({ ...detail, retryInMs: delay });
     await input.sleep(delay);
   }
   return { status: lastStatus, json: lastJson };
@@ -125,6 +169,7 @@ export function createSerialClient(input: {
   sleep: (ms: number) => Promise<void>;
   stats: FetchStats;
   pauseMs?: number;
+  log?: (line: string) => void;
 }): (url: string) => Promise<{ status: number; json: unknown | null }> {
   const pauseMs = input.pauseMs ?? REQUEST_PAUSE_MS;
   let primed = false;
@@ -138,6 +183,7 @@ export function createSerialClient(input: {
       http: input.http,
       sleep: input.sleep,
       stats: input.stats,
+      log: input.log,
     });
   };
 }
