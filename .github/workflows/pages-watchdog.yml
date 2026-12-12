@@ -17,18 +17,13 @@ on:
           - live
           - stale-test
         default: live
-  pull_request:
-    paths:
-      - scripts/watchdog.ts
-      - .github/workflows/pages-watchdog.yml
-      - test/watchdog.test.ts
 
 permissions:
   contents: read
 
 jobs:
   stale-test:
-    if: github.event_name == 'pull_request' || github.event.inputs.scenario == 'stale-test'
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.scenario == 'stale-test'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -36,6 +31,8 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -60,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || 'main' }}
+          ref: main
       - uses: actions/setup-node@v4
         with:
           node-version: 22

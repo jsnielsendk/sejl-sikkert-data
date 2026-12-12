@@ -94,6 +94,7 @@ describe('GitHub workflows', () => {
     expect(text).toContain('15 January 2027');
     expect(text).not.toContain('secrets.');
     expect(text).not.toContain('pull_request_target');
+    expect(text).not.toContain('pull_request:');
     expect(script).toContain('Pages-data ældre end 6 t');
     expect(script).toContain('pages-stale');
     expect(script).toContain("inputs: { force: 'true' }");
@@ -102,14 +103,6 @@ describe('GitHub workflows', () => {
     expect(staleAt).toBeGreaterThan(0);
     expect(text.slice(staleAt, liveAt)).not.toContain('actions: write');
     expect(text.slice(liveAt)).toContain('actions: write');
-  });
-
-  it('proves a forced 429 on the reliability branch without deploying', () => {
-    const text = workflow('proof-429.yml');
-    expect(text).toContain('FORCE_DMI_429_TILES: r0c2');
-    expect(text).toContain('pages-build-reliability');
-    expect(text).toContain('timeout-minutes: 45');
-    expect(text).not.toContain('deploy-pages');
-    expect(text).not.toContain('secrets.');
+    expect(text.slice(liveAt)).toContain('ref: main');
   });
 });

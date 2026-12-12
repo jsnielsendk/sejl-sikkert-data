@@ -12,7 +12,7 @@ Pausen mellem DMI-kald, også mellem flisernes cubes, er 2 sekunder. Sæt `DMI_P
 
 Én flise, vind eller strøm, kan fejle uden at stoppe bygget. Efter genforsøgene hentes den sidste gode udgave fra den publicerede Pages-version. Den genbrugte fil beholder sit eget `modelRunAt`. Manifestet får `reused: true` og `ageMs`, som er alderen af `modelRunAt` ved `generatedAt`. Findes der ingen tidligere fil, udelades flisen, og den står i `omitted` med årsag. Appen læser kun `tiles` og ignorerer de ekstra felter. Bygget fejler kun, når alle fliser fejler. Så skrives der ikke et manifest, og deploy kører ikke.
 
-`FORCE_DMI_429_TILES=r0c2` tvinger HTTP 429 på de navngivne flisers cubes, så genforsøg og genbrug kan bevises, uden at DMI selv svarer 429. Flere id'er adskilles med komma. Workflow-inputtet `force_429_tiles` sætter variablen og springer deploy over. `proof-429.yml` kører samme bevis på et pull request, hvis branchen hedder `pages-build-reliability`, fordi denne agents token ikke har `actions:write` og derfor ikke kan sende `workflow_dispatch`. Beviset publicerer ikke.
+`FORCE_DMI_429_TILES=r0c2` tvinger HTTP 429 på de navngivne flisers cubes, så genforsøg og genbrug kan bevises, uden at DMI selv svarer 429. Flere id'er adskilles med komma. Workflow-inputtet `force_429_tiles` sætter variablen og springer deploy over, så en beviskørsel ikke publiceres.
 
 `src/app/checksums.json` har sha256 af appens originale filer ved `7dd41ec73ad5ed2e3b4738800a245dd2e37c890d` i `files`. `excerpts` er sha256 af kopierne i dette repo. Testen fejler, hvis en kopi ændres uden at `excerpts` opdateres. App-repoet er privat, så CI henter ikke kilderne og bruger ikke et token.
 
@@ -28,7 +28,7 @@ En branch som `trigger/build` kan ikke bruges. Miljøet `github-pages` tillader 
 
 Er `modelRunAt` stadig over 6 timer efter forsøget, oprettes eller opdateres ét åbent issue med titlen `Pages-data ældre end 6 t` og label `pages-stale`. Teksten har alder, `modelRunAt`, seneste run-id og fejl. Når data igen er under 6 timer, lukkes issuet. Engineering Lead læser issuet og melder til Chief of Staff.
 
-`workflow_dispatch` med `scenario=stale-test` opretter issuet og lukker det igen uden DMI og uden build. Samme scenarie kører på pull requests, der ændrer watchdog-filerne, så alarmen kan bevises før merge. Scenariet lukker kun et issue, det selv har oprettet.
+`workflow_dispatch` med `scenario=stale-test` opretter issuet og lukker det igen uden DMI og uden build. Scenariet kører ikke på pull requests, så et fork-PR ikke fejler på et læse-token, og så der ikke oprettes et issue ved hver ændring af watchdog-filerne. Scenariet lukker kun et issue, det selv har oprettet. Live-jobbet checker altid `main` ud.
 
 DKSS publicerer en kørsel hver 6. time, ofte senere end timeslaget. Den ældste `modelRunAt` kan derfor være over 6 timer, selv om den seneste tilgængelige kørsel allerede ligger på Pages. Så starter watchdog et build og holder issuet åbent, indtil en nyere kørsel er publiceret. Det følger appens grænse: 12 timer på hver flises `modelRunAt`.
 
