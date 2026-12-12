@@ -16,8 +16,11 @@ export const STALE_ISSUE_TITLE = 'Pages-data ældre end 6 t';
 
 export const STALE_LABEL = 'pages-stale';
 
-/** Do not force another build-deploy until this long after the previous run's start. */
+/** Do not force another build-deploy until this long after the previous successful force. */
 export const WATCHDOG_COOLDOWN_MS = 3 * 60 * 60 * 1000;
+
+/** display_title of a build-deploy run started with force=true. */
+export const WATCHDOG_FORCE_TITLE = 'watchdog-force';
 
 /** build-deploy is always dispatched on main. A branch SHA must not be the ref. */
 export function buildDispatchRequest(): { ref: 'main'; inputs: { force: 'true' } } {
@@ -242,9 +245,17 @@ export type ListedRun = {
   createdAt: string;
   /** When the run started. Falls back to createdAt when the API has no start time. */
   startedAt?: string;
-  /** workflow_dispatch is a forced build. schedule runs do not start the cooldown. */
+  /** workflow_dispatch is a manual or watchdog dispatch. schedule does not cool down. */
   event?: string;
+  /** True only for the watchdog's own force=true dispatch. */
+  force?: boolean;
+  conclusion?: string | null;
 };
+
+/** A successful force=true dispatch. Schedules and failed builds do not count. */
+export function countsTowardCooldown(run: ListedRun): boolean {
+  return run.event === 'workflow_dispatch' && run.force === true && run.conclusion === 'success';
+}
 
 function runStartMs(run: ListedRun): number | null {
   const raw = (run.startedAt ?? run.createdAt).trim();
@@ -257,7 +268,7 @@ function runStartMs(run: ListedRun): number | null {
  * from the latest forced workflow_dispatch, not from scheduled runs. A schedule
  * that skips the build still starts about every 90 minutes, so counting it would
  * keep the cooldown alive and the watchdog would never force a rebuild.
- * A fresh manifest starts nothing. A failed forced dispatch still counts.
+ * A fresh manifest starts nothing. A failed build does not keep the cooldown.
  */
 export function chooseBuildRun(input: {
   stale: boolean;
@@ -280,7 +291,7 @@ export function chooseBuildRun(input: {
   }
   const cooldownMs = input.cooldownMs ?? WATCHDOG_COOLDOWN_MS;
   const latestForced = input.runs
-    .filter((run) => run.event === 'workflow_dispatch')
+    .filter((run) => countsTowardCooldown(run))
     .sort((left, right) => (runStartMs(right) ?? 0) - (runStartMs(left) ?? 0))[0];
   const started = latestForced ? runStartMs(latestForced) : null;
   if (latestForced && started !== null && input.nowMs - started < cooldownMs) {
@@ -631,6 +642,7 @@ type WorkflowRun = {
   created_at: string;
   run_started_at: string | null;
   event: string;
+  display_title: string | null;
 };
 
 function runsFrom(body: unknown): WorkflowRun[] {
@@ -659,6 +671,7 @@ function runsFrom(body: unknown): WorkflowRun[] {
       created_at: row.created_at,
       run_started_at: started,
       event: typeof row.event === 'string' ? row.event : '',
+      display_title: typeof row.display_title === 'string' ? row.display_title : null,
     });
   }
   return runs;
@@ -709,6 +722,8 @@ export async function dispatchBuild(input: {
       createdAt: run.created_at,
       startedAt: run.run_started_at ?? run.created_at,
       event: run.event,
+      force: run.display_title === WATCHDOG_FORCE_TITLE,
+      conclusion: run.conclusion,
     })),
   });
   if (choice.action === 'none') {

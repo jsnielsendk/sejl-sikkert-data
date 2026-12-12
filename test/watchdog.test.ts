@@ -186,6 +186,8 @@ describe('watchdog actions', () => {
             id: 4,
             status: 'completed',
             event: 'workflow_dispatch',
+            force: true,
+            conclusion: 'success',
             createdAt: at(WATCHDOG_COOLDOWN_MS),
             startedAt: at(WATCHDOG_COOLDOWN_MS),
           },
@@ -214,6 +216,8 @@ describe('watchdog actions', () => {
           id: 2,
           status: 'completed',
           event: 'workflow_dispatch',
+          force: true,
+          conclusion: 'success',
           createdAt: at(4 * HOUR),
           startedAt: at(HOUR),
         },
@@ -228,6 +232,8 @@ describe('watchdog actions', () => {
           id: 1,
           status: 'completed',
           event: 'workflow_dispatch',
+          force: true,
+          conclusion: 'success',
           createdAt: at(HOUR),
           startedAt: at(4 * HOUR),
         },
@@ -240,8 +246,10 @@ describe('watchdog actions', () => {
       runs: [
         {
           id: 8,
-          status: 'failure',
+          status: 'completed',
           event: 'workflow_dispatch',
+          force: true,
+          conclusion: 'success',
           createdAt: new Date(NOW - WATCHDOG_COOLDOWN_MS + 1).toISOString(),
         },
       ],
@@ -269,12 +277,32 @@ describe('watchdog actions', () => {
             id: 90,
             status: 'completed',
             event: 'workflow_dispatch',
+            force: true,
+            conclusion: 'success',
             createdAt: at(HOUR),
             startedAt: at(HOUR),
           },
         ],
       }),
     ).toEqual({ action: 'cooldown', runId: 90 });
+    expect(
+      chooseBuildRun({
+        stale: true,
+        nowMs: NOW,
+        runs: [
+          ...scheduled,
+          {
+            id: 91,
+            status: 'completed',
+            event: 'workflow_dispatch',
+            force: true,
+            conclusion: 'failure',
+            createdAt: at(0.5 * HOUR),
+            startedAt: at(0.5 * HOUR),
+          },
+        ],
+      }).action,
+    ).toBe('start');
   });
 
   it('dispatches build-deploy only against main', () => {
@@ -418,10 +446,11 @@ describe('watchdog actions', () => {
                 {
                   id: 15,
                   status: 'completed',
-                  conclusion: 'failure',
+                  conclusion: 'success',
                   created_at: at(4 * HOUR),
                   run_started_at: at(HOUR),
                   event: 'workflow_dispatch',
+                  display_title: 'watchdog-force',
                 },
               ],
             }),
@@ -466,6 +495,24 @@ describe('watchdog actions', () => {
                     created_at: at(0.5 * HOUR),
                     run_started_at: at(0.5 * HOUR),
                     event: 'schedule',
+                  },
+                  {
+                    id: 13,
+                    status: 'completed',
+                    conclusion: 'failure',
+                    created_at: at(0.5 * HOUR),
+                    run_started_at: at(0.5 * HOUR),
+                    event: 'workflow_dispatch',
+                    display_title: 'watchdog-force',
+                  },
+                  {
+                    id: 14,
+                    status: 'completed',
+                    conclusion: 'success',
+                    created_at: at(0.25 * HOUR),
+                    run_started_at: at(0.25 * HOUR),
+                    event: 'workflow_dispatch',
+                    display_title: 'build-deploy',
                   },
                   {
                     id: 12,
