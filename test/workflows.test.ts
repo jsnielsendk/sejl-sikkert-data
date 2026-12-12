@@ -103,4 +103,13 @@ describe('GitHub workflows', () => {
     expect(text.slice(staleAt, liveAt)).not.toContain('actions: write');
     expect(text.slice(liveAt)).toContain('actions: write');
   });
+
+  it('proves a forced 429 on the reliability branch without deploying', () => {
+    const text = workflow('proof-429.yml');
+    expect(text).toContain('FORCE_DMI_429_TILES: r0c2');
+    expect(text).toContain('pages-build-reliability');
+    expect(text).toContain('timeout-minutes: 45');
+    expect(text).not.toContain('deploy-pages');
+    expect(text).not.toContain('secrets.');
+  });
 });

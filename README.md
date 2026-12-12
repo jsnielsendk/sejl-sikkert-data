@@ -12,7 +12,7 @@ Pausen mellem DMI-kald, også mellem flisernes cubes, er 2 sekunder. Sæt `DMI_P
 
 Én flise, vind eller strøm, kan fejle uden at stoppe bygget. Efter genforsøgene hentes den sidste gode udgave fra den publicerede Pages-version. Den genbrugte fil beholder sit eget `modelRunAt`. Manifestet får `reused: true` og `ageMs`, som er alderen af `modelRunAt` ved `generatedAt`. Findes der ingen tidligere fil, udelades flisen, og den står i `omitted` med årsag. Appen læser kun `tiles` og ignorerer de ekstra felter. Bygget fejler kun, når alle fliser fejler. Så skrives der ikke et manifest, og deploy kører ikke.
 
-`FORCE_DMI_429_TILES=r0c2` tvinger HTTP 429 på de navngivne flisers cubes, så genforsøg og genbrug kan bevises, uden at DMI selv svarer 429. Flere id'er adskilles med komma. Workflow-inputtet `force_429_tiles` sætter variablen og springer deploy over, så en beviskørsel ikke publiceres.
+`FORCE_DMI_429_TILES=r0c2` tvinger HTTP 429 på de navngivne flisers cubes, så genforsøg og genbrug kan bevises, uden at DMI selv svarer 429. Flere id'er adskilles med komma. Workflow-inputtet `force_429_tiles` sætter variablen og springer deploy over. `proof-429.yml` kører samme bevis på et pull request, hvis branchen hedder `pages-build-reliability`, fordi denne agents token ikke har `actions:write` og derfor ikke kan sende `workflow_dispatch`. Beviset publicerer ikke.
 
 `src/app/checksums.json` har sha256 af appens originale filer ved `7dd41ec73ad5ed2e3b4738800a245dd2e37c890d` i `files`. `excerpts` er sha256 af kopierne i dette repo. Testen fejler, hvis en kopi ændres uden at `excerpts` opdateres. App-repoet er privat, så CI henter ikke kilderne og bruger ikke et token.
 
