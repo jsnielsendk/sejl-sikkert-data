@@ -209,4 +209,81 @@ describe('DMI retry', () => {
     expect(report.saw429).toBe(true);
     expect(cubes).toBeGreaterThan(1);
   });
+
+  it('logs every 429 and 5xx attempt and retries at least three times', async () => {
+    const lines: string[] = [];
+    const waits: number[] = [];
+    const seen = stats();
+    const statuses = [429, 503, 500, 502, 200];
+    let call = 0;
+    const result = await fetchJson({
+      url: 'https://opendataapi.dmi.dk/backoff',
+      stats: seen,
+      random: () => 1,
+      log: (line) => {
+        lines.push(line);
+      },
+      sleep: async (ms) => {
+        waits.push(ms);
+      },
+      http: async () => jsonResponse(statuses[call++] ?? 200, { ok: true }),
+    });
+    expect(result.status).toBe(200);
+    expect(seen.calls).toBe(5);
+    expect(waits.length).toBeGreaterThanOrEqual(3);
+    expect(waits[0]).toBeLessThan(waits[1] ?? 0);
+    expect(waits[1]).toBeLessThan(waits[2] ?? 0);
+    expect(lines.map((line) => line.match(/status=\d+/)?.[0])).toEqual([
+      'status=429',
+      'status=503',
+      'status=500',
+      'status=502',
+      'status=200',
+    ]);
+    expect(lines[0]).toContain('DMI attempt 1/6');
+    expect(lines[0]).toContain('retryInMs=20000');
+    expect(lines.at(-1)).toContain('DMI attempt 5/6');
+
+    const capped: number[] = [];
+    const cappedLines: string[] = [];
+    const busy = stats();
+    const stuck = await fetchJson({
+      url: 'https://opendataapi.dmi.dk/capped-429',
+      stats: busy,
+      log: (line) => {
+        cappedLines.push(line);
+      },
+      sleep: async (ms) => {
+        capped.push(ms);
+      },
+      http: async () => ({
+        status: 429,
+        body: new TextEncoder().encode('{}'),
+        headers: { get: (name) => (name.toLowerCase() === 'retry-after' ? '600' : null) },
+      }),
+    });
+    expect(stuck.status).toBe(429);
+    expect(capped.length).toBeGreaterThanOrEqual(3);
+    expect(capped.every((ms) => ms === MAX_RETRY_AFTER_MS)).toBe(true);
+    expect(cappedLines.some((line) => line.includes('stop=budget'))).toBe(true);
+
+    const after: number[] = [];
+    const server = stats();
+    const recovered = await fetchJson({
+      url: 'https://opendataapi.dmi.dk/503-retry-after',
+      stats: server,
+      log: () => undefined,
+      sleep: async (ms) => {
+        after.push(ms);
+      },
+      http: async () => ({
+        status: server.calls === 1 ? 503 : 200,
+        body: new TextEncoder().encode('{}'),
+        headers: { get: (name) => (name.toLowerCase() === 'retry-after' ? '45' : null) },
+      }),
+    });
+    expect(recovered.status).toBe(200);
+    expect(server.calls).toBe(2);
+    expect(after).toEqual([45_000]);
+  });
 });

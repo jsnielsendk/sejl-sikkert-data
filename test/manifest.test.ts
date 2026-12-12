@@ -53,6 +53,7 @@ describe('manifest', () => {
       license: string;
       licenseUrl: string;
       modelRuns: { kind: string; model: string; modelRunAt: string }[];
+      omitted: { id: string; kind: string; reason: string }[];
       tiles: {
         id: string;
         kind: string;
@@ -62,6 +63,8 @@ describe('manifest', () => {
         sha256: string;
         model: string;
         modelRunAt: string;
+        ageMs: number;
+        reused?: boolean;
       }[];
     };
     expect(manifest.generatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/);
@@ -77,6 +80,7 @@ describe('manifest', () => {
     expect(index).toContain('manifest.json');
     const nojekyll = await stat(path.join(outDir, '.nojekyll'));
     expect(nojekyll.isFile()).toBe(true);
+    expect(manifest.omitted).toEqual([]);
     expect(manifest.modelRuns.map((run) => run.model)).toContain('harmonie_dini_sf');
     expect(manifest.modelRuns.some((run) => run.model.startsWith('dkss_'))).toBe(true);
 
@@ -88,6 +92,8 @@ describe('manifest', () => {
         expect(entry).toBeTruthy();
         expect(entry?.bbox).toEqual(tile.bbox);
         expect(entry?.file).toBe(`${kind}/${tile.id}.json`);
+        expect(entry?.reused).toBeUndefined();
+        expect(entry?.ageMs).toBe(Date.parse(manifest.generatedAt) - Date.parse(entry?.modelRunAt ?? ''));
         const file = await readFile(path.join(outDir, entry!.file));
         expect(file.byteLength).toBe(entry?.bytes);
         expect(createHash('sha256').update(file).digest('hex')).toBe(entry?.sha256);

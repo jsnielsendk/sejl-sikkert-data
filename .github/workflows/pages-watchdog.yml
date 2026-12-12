@@ -1,0 +1,72 @@
+name: pages-watchdog
+
+# GitHub's schedule cron drops slots, so this job checks the published manifest
+# every hour at minute 7 (the build slots are :17 and :47).
+# Cloudflare Cron replaces this workflow when Jacob's Cloudflare account exists, by 15 January 2027.
+# Do not create that account or add secrets here. The token is GITHUB_TOKEN.
+
+on:
+  schedule:
+    - cron: '7 * * * *'
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: live reads Pages. stale-test opens the pages-stale issue and closes it, without DMI or a build.
+        type: choice
+        options:
+          - live
+          - stale-test
+        default: live
+  pull_request:
+    paths:
+      - scripts/watchdog.ts
+      - .github/workflows/pages-watchdog.yml
+      - test/watchdog.test.ts
+
+permissions:
+  contents: read
+
+jobs:
+  stale-test:
+    if: github.event_name == 'pull_request' || github.event.inputs.scenario == 'stale-test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Open and close the pages-stale issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          WATCHDOG_SCENARIO: stale-test
+        run: node --experimental-strip-types scripts/watchdog.ts
+
+  live:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.scenario != 'stale-test')
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    concurrency:
+      group: pages-watchdog
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || 'main' }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check modelRunAt and start a build when it is older than 6 hours
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          WATCHDOG_SCENARIO: live
+        run: node --experimental-strip-types scripts/watchdog.ts

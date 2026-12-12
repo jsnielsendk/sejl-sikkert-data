@@ -8,7 +8,9 @@ import { appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export const PAGES_MANIFEST_URL = 'https://jsnielsendk.github.io/sejl-sikkert-data/manifest.json';
+import { PAGES_MANIFEST_URL } from '../src/config.ts';
+
+export { PAGES_MANIFEST_URL };
 
 /** Cache-bust the public manifest. GitHub Pages may keep the previous JSON. */
 export function publishedManifestUrl(input?: {

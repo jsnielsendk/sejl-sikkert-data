@@ -12,6 +12,10 @@ on:
         description: Build even when the published model run is current
         type: boolean
         default: false
+      force_429_tiles:
+        description: Comma-separated tile ids that receive HTTP 429. Deploy is skipped.
+        type: string
+        default: ''
   push:
     # Only main may deploy to github-pages. The workflow file that runs is the
     # one on the pushed commit, so a side branch cannot be the trigger.
@@ -29,7 +33,8 @@ jobs:
     # Only the data jobs share the group. A skipped issue must not cancel a
     # queued schedule, and close-issue stays outside the group.
     concurrency:
-      group: pages-data
+      # A forced-429 proof must not take the production lock.
+      group: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force_429_tiles != '' && 'pages-data-proof' || 'pages-data' }}
       cancel-in-progress: false
     if: github.event_name != 'issues' || (github.event.issue.title == 'build' && (github.event.issue.user.login == 'jsnielsendk' || github.event.issue.author_association == 'OWNER'))
     runs-on: ubuntu-latest
@@ -38,16 +43,27 @@ jobs:
       contents: read
     outputs:
       skip: ${{ steps.freshness.outputs.skip }}
+      proof: ${{ steps.proof.outputs.value }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          # Proof runs use the dispatched commit. Every other trigger stays on main.
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force_429_tiles != '' && github.sha || 'main' }}
+      - id: proof
+        env:
+          FORCE_DMI_429_TILES: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force_429_tiles || '' }}
+        run: |
+          if [ -n "$FORCE_DMI_429_TILES" ]; then
+            echo "value=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Decide from the DMI model run
         id: freshness
-        if: github.event_name != 'workflow_dispatch' || github.event.inputs.force != 'true'
+        if: github.event_name != 'workflow_dispatch' || (github.event.inputs.force != 'true' && github.event.inputs.force_429_tiles == '')
         run: node --experimental-strip-types scripts/buildDecision.ts
       - if: steps.freshness.outputs.skip != 'true'
         run: npm ci
@@ -57,6 +73,26 @@ jobs:
         env:
           # Pause between DMI calls. Retries have their own capped backoff.
           DMI_PAUSE_MS: '2000'
+          FORCE_DMI_429_TILES: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force_429_tiles || '' }}
+      - name: Log reused tile ages
+        if: steps.proof.outputs.value == 'true' && steps.freshness.outputs.skip != 'true'
+        run: |
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const manifest = JSON.parse(readFileSync("out/manifest.json", "utf8"));
+            const generated = Date.parse(manifest.generatedAt);
+            const tiles = manifest.tiles
+              .filter((tile) => tile.reused || tile.id === "r0c2")
+              .map((tile) => ({
+                id: tile.id,
+                kind: tile.kind,
+                modelRunAt: tile.modelRunAt,
+                reused: tile.reused === true,
+                ageMs: tile.ageMs,
+                ageHours: ((generated - Date.parse(tile.modelRunAt)) / 3600000).toFixed(2),
+              }));
+            console.log(JSON.stringify({ generatedAt: manifest.generatedAt, omitted: manifest.omitted, tiles }, null, 2));
+          '
       - if: steps.freshness.outputs.skip != 'true'
         uses: actions/upload-pages-artifact@v5
         with:
@@ -68,7 +104,7 @@ jobs:
       group: pages-data
       cancel-in-progress: false
     needs: build
-    if: needs.build.result == 'success' && needs.build.outputs.skip != 'true'
+    if: needs.build.result == 'success' && needs.build.outputs.skip != 'true' && needs.build.outputs.proof != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

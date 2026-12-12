@@ -1,7 +1,8 @@
 /**
  * Fetch every configured tile from DMI, convert it with the app's forecast
  * logic, and publish one JSON file per tile and kind plus manifest.json.
- * A failed tile removes the staging directory and leaves any previous out/ in place.
+ * One failed tile is replaced by the last published Pages file, keeping that
+ * file's modelRunAt. The build fails only when every tile fails.
  */
 
 import { createHash } from 'node:crypto';
@@ -30,6 +31,7 @@ import {
   DKSS_IDW_COLLECTION,
   DKSS_NSBS_COLLECTION,
   FORMAT_VERSION,
+  forced429TileIds,
   HARMONIE_COLLECTION,
   pauseMsFromEnv,
   tilesFromConfig,
@@ -43,6 +45,7 @@ import {
   type DmiHttp,
   type FetchStats,
 } from './dmi/serial';
+import { createPublishedPrevious, type PreviousPages, type PublishedTile } from './previousPages';
 import { serializeTile } from './serializeTile';
 
 export type ManifestTile = {
@@ -54,6 +57,16 @@ export type ManifestTile = {
   sha256: string;
   model: string;
   modelRunAt: string;
+  /** Age of modelRunAt at generatedAt, in milliseconds. */
+  ageMs: number;
+  /** Present when the bytes are the previous Pages file, not a new DMI fetch. */
+  reused?: boolean;
+};
+
+export type OmittedTile = {
+  id: string;
+  kind: 'wind' | 'current';
+  reason: string;
 };
 
 export type Manifest = {
@@ -64,6 +77,7 @@ export type Manifest = {
   licenseUrl: string;
   modelRuns: { kind: 'wind' | 'current'; model: string; modelRunAt: string }[];
   tiles: ManifestTile[];
+  omitted: OmittedTile[];
 };
 
 export type BuildReport = {
@@ -72,6 +86,8 @@ export type BuildReport = {
   durationMs: number;
   bytes: number;
   outDir: string;
+  reused: Pick<ManifestTile, 'id' | 'kind' | 'model' | 'modelRunAt' | 'ageMs'>[];
+  omitted: OmittedTile[];
 };
 
 export type BuildOptions = {
@@ -81,7 +97,22 @@ export type BuildOptions = {
   http?: DmiHttp;
   sleep?: (ms: number) => Promise<void>;
   pauseMs?: number;
+  previous?: PreviousPages;
+  /** Overrides FORCE_DMI_429_TILES when set, including an empty set. */
+  force429Tiles?: ReadonlySet<string>;
+  log?: (line: string) => void;
 };
+
+function defaultBuildLog(line: string): void {
+  if (process.env.VITEST === 'true') {
+    return;
+  }
+  console.error(line);
+}
+
+function clip(text: string): string {
+  return text.length > 500 ? `${text.slice(0, 500)}…` : text;
+}
 
 type ModelRun = { id: string; modelRunAt: string };
 
@@ -193,12 +224,29 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
   const tiles = options.tiles ?? tilesFromConfig();
   const window = forecastWindow(now);
   const stats: FetchStats = { calls: 0, saw429: false };
+  const log = options.log ?? defaultBuildLog;
+  const forced = options.force429Tiles ?? forced429TileIds();
+  let forceCube = false;
+  const innerHttp = options.http ?? defaultHttp;
+  const http: DmiHttp = async (url) => {
+    if (forceCube && url.includes('/cube')) {
+      log(`FORCE_DMI_429 status=429 url=${url}`);
+      return {
+        status: 429,
+        body: new TextEncoder().encode('{"message":"forced 429"}'),
+        headers: { get: () => null },
+      };
+    }
+    return innerHttp(url);
+  };
   const get = createSerialClient({
-    http: options.http ?? defaultHttp,
+    http,
     sleep: options.sleep ?? delay,
     stats,
     pauseMs: options.pauseMs ?? pauseMsFromEnv(),
+    log,
   });
+  const previous = options.previous ?? createPublishedPrevious({ log, cacheKey: String(started) });
   const runs = new Map<string, ModelRun>();
   const resolved = path.resolve(options.outDir);
   const staging = `${resolved}.partial`;
@@ -208,17 +256,42 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
   await mkdir(staging, { recursive: true });
 
   try {
-    const written: ManifestTile[] = [];
+    const written: DraftTile[] = [];
+    const omitted: OmittedTile[] = [];
     for (const tile of tiles) {
-      const wind = await loadWind(tile);
-      written.push(await writeTile(staging, tile, 'wind', wind));
-      const current = await loadCurrent(tile);
-      written.push(await writeTile(staging, tile, 'current', current));
-      if (process.env.VITEST !== 'true') {
-        console.error(`tile ${tile.id} wind=${wind.model} current=${current.model}`);
+      for (const kind of ['wind', 'current'] as const) {
+        forceCube = forced.has(tile.id);
+        try {
+          const forecast = kind === 'wind' ? await loadWind(tile) : await loadCurrent(tile);
+          written.push(await writeTile(staging, tile, kind, forecast));
+          log(`tile ${tile.id} ${kind}=${forecast.model}`);
+        } catch (error) {
+          const reason = clip(error instanceof Error ? error.message : String(error));
+          log(`tile ${tile.id} ${kind} failed: ${reason}`);
+          let saved: PublishedTile | null = null;
+          try {
+            saved = await previous.getTile(tile.id, kind);
+          } catch (previousError) {
+            const message = previousError instanceof Error ? previousError.message : String(previousError);
+            log(`tile ${tile.id} ${kind} previous unavailable: ${message}`);
+          }
+          if (saved) {
+            written.push(await writeReused(staging, saved));
+            log(`tile ${tile.id} ${kind} reused modelRunAt=${saved.modelRunAt}`);
+          } else {
+            omitted.push({ id: tile.id, kind, reason });
+            log(`tile ${tile.id} ${kind} omitted: no previous tile`);
+          }
+        } finally {
+          forceCube = false;
+        }
       }
     }
-    const manifest = manifestFor(written);
+    if (written.length === 0) {
+      const list = omitted.map((item) => `${item.kind}/${item.id}`).join(', ');
+      throw new Error(`all tiles failed (${omitted.length}): ${list}`);
+    }
+    const manifest = manifestFor(written, omitted);
     const manifestJson = JSON.stringify(manifest);
     const indexHtml = pagesIndexHtml();
     await writeFile(path.join(staging, 'manifest.json'), manifestJson);
@@ -226,7 +299,7 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
     await writeFile(path.join(staging, '.nojekyll'), '');
     await publishStaging(staging, resolved, backup);
     const bytes =
-      written.reduce((sum, tile) => sum + tile.bytes, 0) +
+      manifest.tiles.reduce((sum, tile) => sum + tile.bytes, 0) +
       Buffer.byteLength(manifestJson) +
       Buffer.byteLength(indexHtml);
     return {
@@ -235,6 +308,16 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
       durationMs: Date.now() - started,
       bytes,
       outDir: resolved,
+      reused: manifest.tiles
+        .filter((tile) => tile.reused)
+        .map((tile) => ({
+          id: tile.id,
+          kind: tile.kind,
+          model: tile.model,
+          modelRunAt: tile.modelRunAt,
+          ageMs: tile.ageMs,
+        })),
+      omitted: manifest.omitted,
     };
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
@@ -382,12 +465,30 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
   }
 }
 
+type DraftTile = Omit<ManifestTile, 'ageMs'>;
+
+async function writeReused(staging: string, tile: PublishedTile): Promise<DraftTile> {
+  await mkdir(path.join(staging, tile.kind), { recursive: true });
+  await writeFile(path.join(staging, tile.kind, `${tile.id}.json`), tile.body);
+  return {
+    id: tile.id,
+    kind: tile.kind,
+    bbox: tile.bbox,
+    file: tile.file,
+    bytes: tile.bytes,
+    sha256: tile.sha256,
+    model: tile.model,
+    modelRunAt: tile.modelRunAt,
+    reused: true,
+  };
+}
+
 async function writeTile(
   staging: string,
   tile: Tile,
   kind: 'wind' | 'current',
   forecast: NeutralForecast,
-): Promise<ManifestTile> {
+): Promise<DraftTile> {
   const json = serializeTile(forecast);
   const file = path.posix.join(kind, `${tile.id}.json`);
   await mkdir(path.join(staging, kind), { recursive: true });
@@ -420,10 +521,16 @@ function pagesIndexHtml(): string {
 `;
 }
 
-function manifestFor(tiles: readonly ManifestTile[]): Manifest {
+function manifestFor(tiles: readonly DraftTile[], omitted: readonly OmittedTile[]): Manifest {
+  const generatedAt = formatUtc(new Date());
+  const generatedMs = Date.parse(generatedAt);
+  const aged: ManifestTile[] = tiles.map((tile) => ({
+    ...tile,
+    ageMs: generatedMs - Date.parse(tile.modelRunAt),
+  }));
   const seen = new Set<string>();
   const modelRuns: Manifest['modelRuns'] = [];
-  for (const tile of tiles) {
+  for (const tile of aged) {
     const key = `${tile.kind}|${tile.model}|${tile.modelRunAt}`;
     if (seen.has(key)) {
       continue;
@@ -432,13 +539,14 @@ function manifestFor(tiles: readonly ManifestTile[]): Manifest {
     modelRuns.push({ kind: tile.kind, model: tile.model, modelRunAt: tile.modelRunAt });
   }
   return {
-    generatedAt: formatUtc(new Date()),
+    generatedAt,
     formatVersion: FORMAT_VERSION,
     attribution: DATA_ATTRIBUTION,
     license: DATA_LICENSE,
     licenseUrl: DATA_LICENSE_URL,
     modelRuns,
-    tiles: [...tiles],
+    tiles: aged,
+    omitted: [...omitted],
   };
 }
 
