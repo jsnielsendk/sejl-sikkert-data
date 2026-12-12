@@ -181,7 +181,15 @@ describe('watchdog actions', () => {
       chooseBuildRun({
         stale: true,
         nowMs: NOW,
-        runs: [{ id: 4, status: 'completed', createdAt: at(WATCHDOG_COOLDOWN_MS) }],
+        runs: [
+          {
+            id: 4,
+            status: 'completed',
+            event: 'workflow_dispatch',
+            createdAt: at(WATCHDOG_COOLDOWN_MS),
+            startedAt: at(WATCHDOG_COOLDOWN_MS),
+          },
+        ],
       }).action,
     ).toBe('start');
     expect(
@@ -197,17 +205,33 @@ describe('watchdog actions', () => {
     expect(chooseBuildRun({ stale: false, nowMs: NOW, runs: [] })).toEqual({ action: 'none', runId: null });
   });
 
-  it('cools down for 3 hours after the latest build-deploy start and still leaves the alarm path open', () => {
+  it('cools down for 3 hours after the latest forced dispatch, not after scheduled runs', () => {
     const cooled = chooseBuildRun({
       stale: true,
       nowMs: NOW,
-      runs: [{ id: 2, status: 'completed', createdAt: at(4 * HOUR), startedAt: at(HOUR) }],
+      runs: [
+        {
+          id: 2,
+          status: 'completed',
+          event: 'workflow_dispatch',
+          createdAt: at(4 * HOUR),
+          startedAt: at(HOUR),
+        },
+      ],
     });
     expect(cooled).toEqual({ action: 'cooldown', runId: 2 });
     const byCreated = chooseBuildRun({
       stale: true,
       nowMs: NOW,
-      runs: [{ id: 1, status: 'completed', createdAt: at(HOUR), startedAt: at(4 * HOUR) }],
+      runs: [
+        {
+          id: 1,
+          status: 'completed',
+          event: 'workflow_dispatch',
+          createdAt: at(HOUR),
+          startedAt: at(4 * HOUR),
+        },
+      ],
     });
     expect(byCreated.action).toBe('start');
     const justInside = chooseBuildRun({
@@ -216,12 +240,41 @@ describe('watchdog actions', () => {
       runs: [
         {
           id: 8,
-          status: 'completed',
+          status: 'failure',
+          event: 'workflow_dispatch',
           createdAt: new Date(NOW - WATCHDOG_COOLDOWN_MS + 1).toISOString(),
         },
       ],
     });
     expect(justInside.action).toBe('cooldown');
+
+    const scheduled = [0.5, 2, 3.5, 5].map((hours, index) => ({
+      id: index + 1,
+      status: 'completed',
+      event: 'schedule',
+      createdAt: at(hours * HOUR),
+      startedAt: at(hours * HOUR),
+    }));
+    expect(chooseBuildRun({ stale: true, nowMs: NOW, runs: scheduled })).toEqual({
+      action: 'start',
+      runId: null,
+    });
+    expect(
+      chooseBuildRun({
+        stale: true,
+        nowMs: NOW,
+        runs: [
+          ...scheduled,
+          {
+            id: 90,
+            status: 'completed',
+            event: 'workflow_dispatch',
+            createdAt: at(HOUR),
+            startedAt: at(HOUR),
+          },
+        ],
+      }),
+    ).toEqual({ action: 'cooldown', runId: 90 });
   });
 
   it('dispatches build-deploy only against main', () => {
@@ -328,7 +381,7 @@ describe('watchdog actions', () => {
       dispatch: async () => ({
         runId: '15',
         conclusion: 'cooldown',
-        error: 'cooldown: build-deploy run 15 startede for under 3 timer siden',
+        error: 'cooldown: seneste tvungne build-deploy run 15 startede for under 3 timer siden',
       }),
     });
     expect(result.action).toBe('alarm');
@@ -355,9 +408,17 @@ describe('watchdog actions', () => {
             JSON.stringify({
               workflow_runs: [
                 {
-                  id: 15,
+                  id: 11,
                   status: 'completed',
                   conclusion: 'success',
+                  created_at: at(0.5 * HOUR),
+                  run_started_at: at(0.5 * HOUR),
+                  event: 'schedule',
+                },
+                {
+                  id: 15,
+                  status: 'completed',
+                  conclusion: 'failure',
                   created_at: at(4 * HOUR),
                   run_started_at: at(HOUR),
                   event: 'workflow_dispatch',
@@ -398,6 +459,22 @@ describe('watchdog actions', () => {
           const runs =
             lists === 1
               ? [
+                  {
+                    id: 11,
+                    status: 'completed',
+                    conclusion: 'success',
+                    created_at: at(0.5 * HOUR),
+                    run_started_at: at(0.5 * HOUR),
+                    event: 'schedule',
+                  },
+                  {
+                    id: 12,
+                    status: 'completed',
+                    conclusion: 'success',
+                    created_at: at(2 * HOUR),
+                    run_started_at: at(2 * HOUR),
+                    event: 'schedule',
+                  },
                   {
                     id: 4,
                     status: 'completed',

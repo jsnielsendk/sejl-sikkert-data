@@ -242,6 +242,8 @@ export type ListedRun = {
   createdAt: string;
   /** When the run started. Falls back to createdAt when the API has no start time. */
   startedAt?: string;
+  /** workflow_dispatch is a forced build. schedule runs do not start the cooldown. */
+  event?: string;
 };
 
 function runStartMs(run: ListedRun): number | null {
@@ -252,8 +254,10 @@ function runStartMs(run: ListedRun): number | null {
 
 /**
  * Watch a build that is already queued. Otherwise wait out the cooldown measured
- * from the latest build-deploy start, and only then start a new one.
- * A fresh manifest starts nothing.
+ * from the latest forced workflow_dispatch, not from scheduled runs. A schedule
+ * that skips the build still starts about every 90 minutes, so counting it would
+ * keep the cooldown alive and the watchdog would never force a rebuild.
+ * A fresh manifest starts nothing. A failed forced dispatch still counts.
  */
 export function chooseBuildRun(input: {
   stale: boolean;
@@ -275,14 +279,12 @@ export function chooseBuildRun(input: {
     return { action: 'watch', runId: newestActive.id };
   }
   const cooldownMs = input.cooldownMs ?? WATCHDOG_COOLDOWN_MS;
-  const latest = [...input.runs].sort((left, right) => {
-    const leftMs = runStartMs(left) ?? 0;
-    const rightMs = runStartMs(right) ?? 0;
-    return rightMs - leftMs;
-  })[0];
-  const started = latest ? runStartMs(latest) : null;
-  if (latest && started !== null && input.nowMs - started < cooldownMs) {
-    return { action: 'cooldown', runId: latest.id };
+  const latestForced = input.runs
+    .filter((run) => run.event === 'workflow_dispatch')
+    .sort((left, right) => (runStartMs(right) ?? 0) - (runStartMs(left) ?? 0))[0];
+  const started = latestForced ? runStartMs(latestForced) : null;
+  if (latestForced && started !== null && input.nowMs - started < cooldownMs) {
+    return { action: 'cooldown', runId: latestForced.id };
   }
   return { action: 'start', runId: null };
 }
@@ -706,6 +708,7 @@ export async function dispatchBuild(input: {
       status: run.status,
       createdAt: run.created_at,
       startedAt: run.run_started_at ?? run.created_at,
+      event: run.event,
     })),
   });
   if (choice.action === 'none') {
@@ -715,7 +718,7 @@ export async function dispatchBuild(input: {
     return {
       runId: choice.runId === null ? null : String(choice.runId),
       conclusion: 'cooldown',
-      error: `cooldown: build-deploy run ${choice.runId} startede for under 3 timer siden`,
+      error: `cooldown: seneste tvungne build-deploy run ${choice.runId} startede for under 3 timer siden`,
     };
   }
 
