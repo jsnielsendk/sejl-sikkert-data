@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { STALE_WARN_MS } from '../scripts/manifestFreshness';
 import {
+  buildDispatchRequest,
   chooseBuildRun,
   clocksFromManifest,
   decideWatchdogAge,
@@ -9,8 +10,10 @@ import {
   formatAge,
   planStaleIssueOps,
   runWatchdog,
+  selectWatchdogJob,
   STALE_ISSUE_TITLE,
   staleIssueBody,
+  WATCHDOG_COOLDOWN_MS,
   type Github,
 } from '../scripts/watchdog';
 
@@ -172,23 +175,66 @@ describe('watchdog actions', () => {
     })).toContain('Seneste run-id: 55');
   });
 
-  it('starts nothing while a build is queued and starts when the queue is empty', () => {
+  it('starts nothing while a build is queued and starts when the last start is at least 3 hours ago', () => {
+    expect(WATCHDOG_COOLDOWN_MS).toBe(3 * HOUR);
     expect(
       chooseBuildRun({
         stale: true,
-        runs: [{ id: 4, status: 'completed', createdAt: at(HOUR) }],
+        nowMs: NOW,
+        runs: [{ id: 4, status: 'completed', createdAt: at(WATCHDOG_COOLDOWN_MS) }],
       }).action,
     ).toBe('start');
     expect(
       chooseBuildRun({
         stale: true,
+        nowMs: NOW,
         runs: [
           { id: 4, status: 'completed', createdAt: at(2 * HOUR) },
           { id: 9, status: 'in_progress', createdAt: at(10 * 60 * 1000) },
         ],
       }),
     ).toEqual({ action: 'watch', runId: 9 });
-    expect(chooseBuildRun({ stale: false, runs: [] })).toEqual({ action: 'none', runId: null });
+    expect(chooseBuildRun({ stale: false, nowMs: NOW, runs: [] })).toEqual({ action: 'none', runId: null });
+  });
+
+  it('cools down for 3 hours after the latest build-deploy start and still leaves the alarm path open', () => {
+    const cooled = chooseBuildRun({
+      stale: true,
+      nowMs: NOW,
+      runs: [{ id: 2, status: 'completed', createdAt: at(4 * HOUR), startedAt: at(HOUR) }],
+    });
+    expect(cooled).toEqual({ action: 'cooldown', runId: 2 });
+    const byCreated = chooseBuildRun({
+      stale: true,
+      nowMs: NOW,
+      runs: [{ id: 1, status: 'completed', createdAt: at(HOUR), startedAt: at(4 * HOUR) }],
+    });
+    expect(byCreated.action).toBe('start');
+    const justInside = chooseBuildRun({
+      stale: true,
+      nowMs: NOW,
+      runs: [
+        {
+          id: 8,
+          status: 'completed',
+          createdAt: new Date(NOW - WATCHDOG_COOLDOWN_MS + 1).toISOString(),
+        },
+      ],
+    });
+    expect(justInside.action).toBe('cooldown');
+  });
+
+  it('dispatches build-deploy only against main', () => {
+    expect(buildDispatchRequest()).toEqual({ ref: 'main', inputs: { force: 'true' } });
+    expect(JSON.stringify(buildDispatchRequest())).not.toContain('github.sha');
+  });
+
+  it('runs stale-test only for workflow_dispatch and live on the schedule', () => {
+    expect(selectWatchdogJob({ eventName: 'workflow_dispatch', scenario: 'stale-test' })).toBe('stale-test');
+    expect(selectWatchdogJob({ eventName: 'schedule', scenario: 'stale-test' })).toBe('live');
+    expect(selectWatchdogJob({ eventName: 'schedule' })).toBe('live');
+    expect(selectWatchdogJob({ eventName: 'workflow_dispatch', scenario: 'live' })).toBe('live');
+    expect(selectWatchdogJob({ eventName: 'pull_request', scenario: 'stale-test' })).toBe('none');
   });
 
   it('does not dispatch when the manifest is fresh and closes an open alarm', async () => {
@@ -264,6 +310,133 @@ describe('watchdog actions', () => {
     expect(alarm.issues[0]?.body).toContain('Seneste run-id: 88');
     expect(alarm.issues[0]?.body).toContain('build-deploy run 88 fejlede (failure)');
     expect(alarm.issues[0]?.body).toContain('current/r0c2');
+  });
+
+  it('updates the open alarm during cooldown without treating the data as fresh', async () => {
+    const { github, issues } = githubFake([3]);
+    const result = await runWatchdog({
+      scenario: 'live',
+      nowMs: NOW,
+      runId: 'watch-cd',
+      clock: () => NOW,
+      log: () => undefined,
+      github,
+      readManifest: async () => ({
+        generatedAt: at(8 * HOUR),
+        tiles: [{ id: 'r0c2', kind: 'current', modelRunAt: at(8 * HOUR) }],
+      }),
+      dispatch: async () => ({
+        runId: '15',
+        conclusion: 'cooldown',
+        error: 'cooldown: build-deploy run 15 startede for under 3 timer siden',
+      }),
+    });
+    expect(result.action).toBe('alarm');
+    const issue = issues.find((item) => item.number === 3);
+    expect(issue?.state).toBe('open');
+    expect(issue?.body).toContain('cooldown');
+    expect(issue?.body).toContain('Seneste run-id: 15');
+  });
+
+  it('does not post a new dispatch while the latest build is inside the cooldown', async () => {
+    const calls: string[] = [];
+    const now = NOW;
+    const result = await dispatchBuild({
+      token: 'token',
+      repository: 'jsnielsendk/sejl-sikkert-data',
+      stale: true,
+      nowMs: () => now,
+      log: () => undefined,
+      sleepImpl: async () => undefined,
+      fetchImpl: (url, init) => {
+        calls.push(`${init?.method ?? 'GET'} ${String(url)}`);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              workflow_runs: [
+                {
+                  id: 15,
+                  status: 'completed',
+                  conclusion: 'success',
+                  created_at: at(4 * HOUR),
+                  run_started_at: at(HOUR),
+                  event: 'workflow_dispatch',
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+        );
+      },
+    });
+    expect(result.conclusion).toBe('cooldown');
+    expect(result.runId).toBe('15');
+    expect(calls.some((call) => call.startsWith('POST'))).toBe(false);
+  });
+
+  it('posts workflow_dispatch with ref main when the cooldown has passed', async () => {
+    let posted = '';
+    let lists = 0;
+    const now = NOW;
+    const result = await dispatchBuild({
+      token: 'token',
+      repository: 'jsnielsendk/sejl-sikkert-data',
+      stale: true,
+      nowMs: () => now,
+      pollMs: 1_000,
+      waitMs: 5_000,
+      log: () => undefined,
+      sleepImpl: async () => undefined,
+      fetchImpl: (url, init) => {
+        const href = String(url);
+        if ((init?.method ?? 'GET') === 'POST') {
+          posted = String(init?.body ?? '');
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        if (href.endsWith('/runs?per_page=10')) {
+          lists += 1;
+          const runs =
+            lists === 1
+              ? [
+                  {
+                    id: 4,
+                    status: 'completed',
+                    conclusion: 'success',
+                    created_at: at(5 * HOUR),
+                    run_started_at: at(4 * HOUR),
+                    event: 'schedule',
+                  },
+                ]
+              : [
+                  {
+                    id: 4,
+                    status: 'completed',
+                    conclusion: 'success',
+                    created_at: at(5 * HOUR),
+                    run_started_at: at(4 * HOUR),
+                    event: 'schedule',
+                  },
+                  {
+                    id: 99,
+                    status: 'completed',
+                    conclusion: 'success',
+                    created_at: new Date(now).toISOString(),
+                    run_started_at: new Date(now).toISOString(),
+                    event: 'workflow_dispatch',
+                  },
+                ];
+          return Promise.resolve(new Response(JSON.stringify({ workflow_runs: runs }), { status: 200 }));
+        }
+        if (href.endsWith('/actions/runs/99')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ status: 'completed', conclusion: 'success' }), { status: 200 }),
+          );
+        }
+        return Promise.resolve(new Response('no', { status: 500 }));
+      },
+    });
+    expect(posted).toBe(JSON.stringify(buildDispatchRequest()));
+    expect(result).toEqual({ runId: '99', conclusion: 'success', error: null });
   });
 
   it('opens the alarm issue in the forced scenario and closes the one it created', async () => {
