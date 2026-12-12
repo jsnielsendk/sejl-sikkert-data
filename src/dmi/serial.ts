@@ -34,9 +34,33 @@ function capRetry(ms: number): number {
 }
 
 /**
+ * Milliseconds the Retry-After header asks for, before any cap.
+ * A missing or unusable header is null. The value is not raised to the DMI pause.
+ */
+export function retryAfterRequestedMs(
+  headers?: { get(name: string): string | null },
+  nowMs: number = Date.now(),
+): number | null {
+  const header = headers?.get('retry-after')?.trim() ?? '';
+  if (header === '') {
+    return null;
+  }
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1000);
+  }
+  const when = Date.parse(header);
+  if (!Number.isNaN(when)) {
+    return Math.max(0, when - nowMs);
+  }
+  return null;
+}
+
+/**
  * Wait after attempt `attempt` (0 is the first failure).
  * A Retry-After header is raised to at least the DMI pause, then capped.
- * Without one, the wait is exponential from RETRY_BASE_MS with jitter in the upper half.
+ * Callers must abandon the URL when retryAfterRequestedMs is above that cap.
+ * Without a header, the wait is exponential from RETRY_BASE_MS with jitter in the upper half.
  */
 export function retryDelayMs(
   attempt: number,
@@ -74,7 +98,7 @@ function attemptLog(input: {
   status: number;
   url: string;
   retryInMs?: number;
-  stop?: 'budget';
+  stop?: 'budget' | 'retry-after';
   error?: unknown;
 }): void {
   const parts = [`DMI attempt ${input.attempt + 1}/${MAX_ATTEMPTS}`, `status=${input.status}`];
@@ -148,6 +172,11 @@ export async function fetchJson(input: {
       }
     }
     const detail = { log, attempt, status: lastStatus, url: input.url, error: lastError };
+    const requested = retryAfterRequestedMs(lastHeaders, nowMs());
+    if (requested !== null && requested > MAX_RETRY_AFTER_MS) {
+      attemptLog({ ...detail, stop: 'retry-after' });
+      break;
+    }
     if (attempt >= MAX_ATTEMPTS - 1) {
       attemptLog(detail);
       break;

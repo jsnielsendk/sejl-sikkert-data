@@ -75,7 +75,10 @@ export const MAX_ATTEMPTS = 6;
  */
 export const RETRY_BASE_MS = 20_000;
 
-/** Upper bound for one retry wait, including a large Retry-After. */
+/**
+ * Upper bound for one retry wait. A Retry-After above this abandons the URL.
+ * Shorter Retry-After values are waited out. Exponential backoff is capped here too.
+ */
 export const MAX_RETRY_AFTER_MS = 120_000;
 
 /**

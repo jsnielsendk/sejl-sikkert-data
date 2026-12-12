@@ -12,7 +12,13 @@ import {
   RETRY_BASE_MS,
   tilesFromConfig,
 } from '../src/config';
-import { createSerialClient, fetchJson, retryDelayMs, type FetchStats } from '../src/dmi/serial';
+import {
+  createSerialClient,
+  fetchJson,
+  retryAfterRequestedMs,
+  retryDelayMs,
+  type FetchStats,
+} from '../src/dmi/serial';
 import { buildDataset } from '../src/pipeline';
 import { coverageBody, jsonResponse } from './support';
 
@@ -38,7 +44,7 @@ describe('request pause', () => {
 });
 
 describe('DMI retry', () => {
-  it('follows Retry-After on 429 and caps a huge value', async () => {
+  it('follows a short Retry-After and gives up when it is over 120 seconds', async () => {
     const waited: number[] = [];
     const hinted = stats();
     const afterHeader = await fetchJson({
@@ -67,23 +73,37 @@ describe('DMI retry', () => {
       ),
     ).toBe(45_000);
 
+    const lines: string[] = [];
     const capped: number[] = [];
     const huge = stats();
     const afterHugeHeader = await fetchJson({
       url: 'https://opendataapi.dmi.dk/retry-after-huge',
       stats: huge,
+      log: (line) => {
+        lines.push(line);
+      },
       sleep: async (ms) => {
         capped.push(ms);
       },
       http: async () => ({
-        status: huge.calls === 1 ? 429 : 200,
+        status: 429,
         body: new TextEncoder().encode('{}'),
         headers: { get: (name) => (name.toLowerCase() === 'retry-after' ? '600' : null) },
       }),
     });
-    expect(afterHugeHeader.status).toBe(200);
-    expect(capped).toEqual([MAX_RETRY_AFTER_MS]);
-    expect(MAX_RETRY_AFTER_MS).toBe(120_000);
+    expect(afterHugeHeader.status).toBe(429);
+    expect(huge.calls).toBe(1);
+    expect(capped).toEqual([]);
+    expect(lines.some((line) => line.includes('stop=retry-after'))).toBe(true);
+    expect(retryAfterRequestedMs({ get: () => '600' })).toBe(600_000);
+    expect(retryAfterRequestedMs({ get: () => '120' })).toBe(MAX_RETRY_AFTER_MS);
+    const later = Date.parse('2026-11-27T22:50:00.000Z');
+    expect(
+      retryAfterRequestedMs(
+        { get: (name) => (name.toLowerCase() === 'retry-after' ? 'Fri, 27 Nov 2026 22:52:01 GMT' : null) },
+        later,
+      ),
+    ).toBeGreaterThan(MAX_RETRY_AFTER_MS);
   });
 
   it('raises a short Retry-After to the DMI pause', async () => {
@@ -243,29 +263,6 @@ describe('DMI retry', () => {
     expect(lines[0]).toContain('DMI attempt 1/6');
     expect(lines[0]).toContain('retryInMs=20000');
     expect(lines.at(-1)).toContain('DMI attempt 5/6');
-
-    const capped: number[] = [];
-    const cappedLines: string[] = [];
-    const busy = stats();
-    const stuck = await fetchJson({
-      url: 'https://opendataapi.dmi.dk/capped-429',
-      stats: busy,
-      log: (line) => {
-        cappedLines.push(line);
-      },
-      sleep: async (ms) => {
-        capped.push(ms);
-      },
-      http: async () => ({
-        status: 429,
-        body: new TextEncoder().encode('{}'),
-        headers: { get: (name) => (name.toLowerCase() === 'retry-after' ? '600' : null) },
-      }),
-    });
-    expect(stuck.status).toBe(429);
-    expect(capped.length).toBeGreaterThanOrEqual(3);
-    expect(capped.every((ms) => ms === MAX_RETRY_AFTER_MS)).toBe(true);
-    expect(cappedLines.some((line) => line.includes('stop=budget'))).toBe(true);
 
     const after: number[] = [];
     const server = stats();

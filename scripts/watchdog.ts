@@ -16,6 +16,31 @@ export const STALE_ISSUE_TITLE = 'Pages-data ældre end 6 t';
 
 export const STALE_LABEL = 'pages-stale';
 
+/** Do not force another build-deploy until this long after the previous successful force. */
+export const WATCHDOG_COOLDOWN_MS = 3 * 60 * 60 * 1000;
+
+/** display_title of a build-deploy run started with force=true. */
+export const WATCHDOG_FORCE_TITLE = 'watchdog-force';
+
+/** build-deploy is always dispatched on main. A branch SHA must not be the ref. */
+export function buildDispatchRequest(): { ref: 'main'; inputs: { force: 'true' } } {
+  return { ref: 'main', inputs: { force: 'true' } };
+}
+
+/** stale-test is only a manual workflow_dispatch. Schedule always runs live. */
+export function selectWatchdogJob(input: {
+  eventName: string;
+  scenario?: string;
+}): 'stale-test' | 'live' | 'none' {
+  if (input.eventName === 'workflow_dispatch' && input.scenario === 'stale-test') {
+    return 'stale-test';
+  }
+  if (input.eventName === 'schedule' || input.eventName === 'workflow_dispatch') {
+    return 'live';
+  }
+  return 'none';
+}
+
 const ACTIVE_RUN = new Set(['queued', 'in_progress', 'waiting', 'requested', 'pending']);
 
 export type ModelClock = {
@@ -218,11 +243,40 @@ export type ListedRun = {
   id: number;
   status: string;
   createdAt: string;
+  /** When the run started. Falls back to createdAt when the API has no start time. */
+  startedAt?: string;
+  /** workflow_dispatch is a manual or watchdog dispatch. schedule does not cool down. */
+  event?: string;
+  /** True only for the watchdog's own force=true dispatch. */
+  force?: boolean;
+  conclusion?: string | null;
 };
 
-/** Watch a build that is already queued, otherwise start one. A fresh manifest starts nothing. */
-export function chooseBuildRun(input: { stale: boolean; runs: readonly ListedRun[] }): {
-  action: 'none' | 'watch' | 'start';
+/** A successful force=true dispatch. Schedules and failed builds do not count. */
+export function countsTowardCooldown(run: ListedRun): boolean {
+  return run.event === 'workflow_dispatch' && run.force === true && run.conclusion === 'success';
+}
+
+function runStartMs(run: ListedRun): number | null {
+  const raw = (run.startedAt ?? run.createdAt).trim();
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Watch a build that is already queued. Otherwise wait out the cooldown measured
+ * from the latest forced workflow_dispatch, not from scheduled runs. A schedule
+ * that skips the build still starts about every 90 minutes, so counting it would
+ * keep the cooldown alive and the watchdog would never force a rebuild.
+ * A fresh manifest starts nothing. A failed build does not keep the cooldown.
+ */
+export function chooseBuildRun(input: {
+  stale: boolean;
+  nowMs: number;
+  runs: readonly ListedRun[];
+  cooldownMs?: number;
+}): {
+  action: 'none' | 'watch' | 'start' | 'cooldown';
   runId: number | null;
 } {
   if (!input.stale) {
@@ -231,9 +285,17 @@ export function chooseBuildRun(input: { stale: boolean; runs: readonly ListedRun
   const active = input.runs
     .filter((run) => ACTIVE_RUN.has(run.status))
     .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
-  const newest = active[0];
-  if (newest) {
-    return { action: 'watch', runId: newest.id };
+  const newestActive = active[0];
+  if (newestActive) {
+    return { action: 'watch', runId: newestActive.id };
+  }
+  const cooldownMs = input.cooldownMs ?? WATCHDOG_COOLDOWN_MS;
+  const latestForced = input.runs
+    .filter((run) => countsTowardCooldown(run))
+    .sort((left, right) => (runStartMs(right) ?? 0) - (runStartMs(left) ?? 0))[0];
+  const started = latestForced ? runStartMs(latestForced) : null;
+  if (latestForced && started !== null && input.nowMs - started < cooldownMs) {
+    return { action: 'cooldown', runId: latestForced.id };
   }
   return { action: 'start', runId: null };
 }
@@ -578,7 +640,9 @@ type WorkflowRun = {
   status: string;
   conclusion: string | null;
   created_at: string;
+  run_started_at: string | null;
   event: string;
+  display_title: string | null;
 };
 
 function runsFrom(body: unknown): WorkflowRun[] {
@@ -598,12 +662,16 @@ function runsFrom(body: unknown): WorkflowRun[] {
     if (typeof row.id !== 'number' || typeof row.status !== 'string' || typeof row.created_at !== 'string') {
       continue;
     }
+    const started =
+      'run_started_at' in row && typeof row.run_started_at === 'string' ? row.run_started_at : null;
     runs.push({
       id: row.id,
       status: row.status,
       conclusion: typeof row.conclusion === 'string' ? row.conclusion : null,
       created_at: row.created_at,
+      run_started_at: started,
       event: typeof row.event === 'string' ? row.event : '',
+      display_title: typeof row.display_title === 'string' ? row.display_title : null,
     });
   }
   return runs;
@@ -647,10 +715,26 @@ export async function dispatchBuild(input: {
   const listed = await listRuns();
   const choice = chooseBuildRun({
     stale: input.stale,
-    runs: listed.map((run) => ({ id: run.id, status: run.status, createdAt: run.created_at })),
+    nowMs: nowMs(),
+    runs: listed.map((run) => ({
+      id: run.id,
+      status: run.status,
+      createdAt: run.created_at,
+      startedAt: run.run_started_at ?? run.created_at,
+      event: run.event,
+      force: run.display_title === WATCHDOG_FORCE_TITLE,
+      conclusion: run.conclusion,
+    })),
   });
   if (choice.action === 'none') {
     return { runId: null, conclusion: null, error: null };
+  }
+  if (choice.action === 'cooldown') {
+    return {
+      runId: choice.runId === null ? null : String(choice.runId),
+      conclusion: 'cooldown',
+      error: `cooldown: seneste tvungne build-deploy run ${choice.runId} startede for under 3 timer siden`,
+    };
   }
 
   let runId = choice.runId;
@@ -659,7 +743,7 @@ export async function dispatchBuild(input: {
     const { status, body } = await call('/actions/workflows/build-deploy.yml/dispatches', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ref: 'main', inputs: { force: 'true' } }),
+      body: JSON.stringify(buildDispatchRequest()),
     });
     if (status !== 204 && status !== 200) {
       return { runId: null, conclusion: null, error: `workflow_dispatch HTTP ${status}: ${clipBody(body)}` };

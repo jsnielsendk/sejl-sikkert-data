@@ -116,6 +116,39 @@ describe('tile reuse', () => {
     }
   });
 
+  it('reuses the published tile when Retry-After is longer than 120 seconds', async () => {
+    const outDir = await mkdtemp(path.join(tmpdir(), 'sejl-long-retry-'));
+    dirs.push(outDir);
+    const tile = tilesFromConfig().find((item) => item.id === 'r0c2');
+    expect(tile).toBeTruthy();
+    const saved = [previousTile(tile!, 'wind'), previousTile(tile!, 'current')];
+    let cubes = 0;
+    const report = await buildDataset({
+      outDir,
+      now: NOW,
+      tiles: [tile!],
+      pauseMs: 0,
+      sleep: async () => undefined,
+      http: (url) => {
+        if (url.includes('/cube')) {
+          cubes += 1;
+          return Promise.resolve({
+            status: 429,
+            body: new TextEncoder().encode('{"message":"slow"}'),
+            headers: { get: (name) => (name.toLowerCase() === 'retry-after' ? '600' : null) },
+          });
+        }
+        return Promise.resolve(jsonResponse(200, { instances: [{ id: '2026-11-25T150000Z' }] }));
+      },
+      previous: {
+        getTile: (id, kind) => Promise.resolve(saved.find((item) => item.id === id && item.kind === kind) ?? null),
+      },
+    });
+    expect(cubes).toBe(2);
+    expect(report.reused.map((item) => item.modelRunAt)).toEqual([OLD_RUN, OLD_RUN]);
+    expect(report.omitted).toEqual([]);
+  });
+
   it('omits a failed tile when Pages has no previous file and still publishes the rest', async () => {
     const outDir = await mkdtemp(path.join(tmpdir(), 'sejl-omit-'));
     dirs.push(outDir);
