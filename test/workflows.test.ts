@@ -84,6 +84,15 @@ describe('GitHub workflows', () => {
     const text = workflow('pages-watchdog.yml');
     const script = readFileSync(path.join(root, 'scripts', 'watchdog.ts'), 'utf8');
     expect(text).toContain("cron: '7 * * * *'");
+    const crons = [...text.matchAll(/cron: '([^']+)'/g)].map((match) => match[1]);
+    expect(crons).toEqual(['7 * * * *', '23 * * * *', '37 * * * *', '53 * * * *']);
+    const minutes = crons.map((cron) => Number(cron.split(' ')[0]));
+    expect(minutes.every((minute) => minute !== 0 && minute !== 17 && minute !== 47)).toBe(true);
+    const gaps = minutes.map((minute, index) => {
+      const next = minutes[(index + 1) % minutes.length] ?? minute;
+      return (next - minute + 60) % 60;
+    });
+    expect(Math.max(...gaps)).toBeLessThanOrEqual(16);
     expect(text).toContain('workflow_dispatch:');
     expect(text).toContain('stale-test');
     expect(text).toContain('WATCHDOG_SCENARIO');
