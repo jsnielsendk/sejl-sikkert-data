@@ -16,11 +16,13 @@ import {
   WATCHDOG_ALARM_MS,
   WATCHDOG_COOLDOWN_MS,
   WATCHDOG_FORCE_MS,
+  type DispatchResult,
   type Github,
 } from '../scripts/watchdog';
 
 const NOW = Date.parse('2026-12-12T12:00:00.000Z');
-const HOUR = 60 * 60 * 1000;
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
 
 function at(ageMs: number): string {
   return new Date(NOW - ageMs).toISOString();
@@ -278,7 +280,7 @@ describe('watchdog force and alarm thresholds', () => {
     expect(issues).toEqual([]);
   });
 
-  it('does not force at 4h01 while a successful watchdog-force is inside the 3 hour cooldown', async () => {
+  it('does not force at 4h01 while a successful watchdog-force is inside the 1 hour cooldown', async () => {
     const calls: string[] = [];
     const { github, issues } = githubFake();
     const result = await runWatchdog({
@@ -318,8 +320,8 @@ describe('watchdog force and alarm thresholds', () => {
                       id: 15,
                       status: 'completed',
                       conclusion: 'success',
-                      created_at: at(HOUR),
-                      run_started_at: at(HOUR),
+                      created_at: at(59 * MINUTE),
+                      run_started_at: at(59 * MINUTE),
                       event: 'workflow_dispatch',
                       display_title: 'watchdog-force',
                     },
@@ -398,6 +400,244 @@ describe('watchdog force and alarm thresholds', () => {
   });
 });
 
+function workflowRun(input: { id: number; ageMs: number; event: string; title?: string }): Record<string, unknown> {
+  return {
+    id: input.id,
+    status: 'completed',
+    conclusion: 'success',
+    created_at: at(input.ageMs),
+    run_started_at: at(input.ageMs),
+    event: input.event,
+    ...(input.title ? { display_title: input.title } : {}),
+  };
+}
+
+function listingDispatch(runs: Record<string, unknown>[]): {
+  run: () => Promise<DispatchResult>;
+  posted: () => string;
+} {
+  let posted = '';
+  let lists = 0;
+  const run = () =>
+    dispatchBuild({
+      token: 'token',
+      repository: 'jsnielsendk/sejl-sikkert-data',
+      stale: true,
+      nowMs: () => NOW,
+      pollMs: 1_000,
+      waitMs: 5_000,
+      log: () => undefined,
+      sleepImpl: async () => undefined,
+      fetchImpl: (url, init) => {
+        const href = String(url);
+        if ((init?.method ?? 'GET') === 'POST') {
+          posted = String(init?.body ?? '');
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        if (href.endsWith('/runs?per_page=10')) {
+          lists += 1;
+          const body =
+            lists === 1
+              ? runs
+              : [
+                  {
+                    id: 99,
+                    status: 'completed',
+                    conclusion: 'success',
+                    created_at: new Date(NOW).toISOString(),
+                    run_started_at: new Date(NOW).toISOString(),
+                    event: 'workflow_dispatch',
+                    display_title: 'watchdog-force',
+                  },
+                ];
+          return Promise.resolve(new Response(JSON.stringify({ workflow_runs: body }), { status: 200 }));
+        }
+        if (href.endsWith('/actions/runs/99')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ status: 'completed', conclusion: 'success' }), { status: 200 }),
+          );
+        }
+        return Promise.resolve(new Response('no', { status: 500 }));
+      },
+    });
+  return { run, posted: () => posted };
+}
+
+async function expectUntrustedClock(body: unknown): Promise<void> {
+  expect(WATCHDOG_FORCE_MS).toBe(4 * HOUR);
+  expect(WATCHDOG_ALARM_MS).toBe(6 * HOUR);
+  expect(WATCHDOG_COOLDOWN_MS).toBe(HOUR);
+  expect(59 * MINUTE).toBeLessThan(WATCHDOG_COOLDOWN_MS);
+  expect(61 * MINUTE).toBeGreaterThan(WATCHDOG_COOLDOWN_MS);
+
+  const parsed = clocksFromManifest(body);
+  expect(parsed.present).toBe(true);
+  const age = decideWatchdogAge({
+    nowMs: NOW,
+    manifestPresent: parsed.present,
+    modelRunAts: parsed.clocks,
+    forceMs: WATCHDOG_FORCE_MS,
+    staleMs: WATCHDOG_ALARM_MS,
+  });
+  expect(age.force).toBe(true);
+  expect(age.stale).toBe(true);
+
+  const forcedAt = (ageMs: number) => ({
+    id: 15,
+    status: 'completed',
+    event: 'workflow_dispatch' as const,
+    force: true,
+    conclusion: 'success' as const,
+    createdAt: at(ageMs),
+    startedAt: at(ageMs),
+  });
+  const scheduledAt = (ageMs: number) => ({
+    id: 11,
+    status: 'completed',
+    event: 'schedule' as const,
+    force: false,
+    conclusion: 'success' as const,
+    createdAt: at(ageMs),
+    startedAt: at(ageMs),
+  });
+  expect(
+    chooseBuildRun({ stale: age.force, nowMs: NOW, runs: [scheduledAt(2 * HOUR), forcedAt(59 * MINUTE)] }),
+  ).toEqual({ action: 'cooldown', runId: 15 });
+  expect(
+    chooseBuildRun({ stale: age.force, nowMs: NOW, runs: [scheduledAt(10 * MINUTE), forcedAt(61 * MINUTE)] }),
+  ).toEqual({ action: 'start', runId: null });
+
+  const idle = listingDispatch([]);
+  const opened = githubFake();
+  const openedResult = await runWatchdog({
+    scenario: 'live',
+    nowMs: NOW,
+    runId: 'watch-bad',
+    clock: () => NOW,
+    log: () => undefined,
+    github: opened.github,
+    readManifest: async () => body,
+    dispatch: idle.run,
+  });
+  expect(idle.posted()).toBe(JSON.stringify(buildDispatchRequest()));
+  expect(openedResult).toEqual({ action: 'alarm', issueNumber: 1 });
+  expect(opened.issues[0]?.state).toBe('open');
+  expect(opened.issues[0]?.title).toBe(STALE_ISSUE_TITLE);
+  expect(opened.issues[0]?.body).toContain('Seneste run-id: 99');
+
+  const cooled = listingDispatch([
+    workflowRun({ id: 11, ageMs: 2 * HOUR, event: 'schedule' }),
+    workflowRun({ id: 15, ageMs: 59 * MINUTE, event: 'workflow_dispatch', title: 'watchdog-force' }),
+  ]);
+  const during = githubFake();
+  const duringResult = await runWatchdog({
+    scenario: 'live',
+    nowMs: NOW,
+    runId: 'watch-bad-59',
+    clock: () => NOW,
+    log: () => undefined,
+    github: during.github,
+    readManifest: async () => body,
+    dispatch: cooled.run,
+  });
+  expect(cooled.posted()).toBe('');
+  expect(duringResult).toEqual({ action: 'alarm', issueNumber: 1 });
+  expect(during.issues[0]?.state).toBe('open');
+  expect(during.issues[0]?.body).toContain('Seneste run-id: 15');
+  expect(during.issues[0]?.body).toContain('under 1 time');
+
+  const later = listingDispatch([
+    workflowRun({ id: 11, ageMs: 10 * MINUTE, event: 'schedule' }),
+    workflowRun({ id: 15, ageMs: 61 * MINUTE, event: 'workflow_dispatch', title: 'watchdog-force' }),
+  ]);
+  const after = githubFake();
+  const afterResult = await runWatchdog({
+    scenario: 'live',
+    nowMs: NOW,
+    runId: 'watch-bad-61',
+    clock: () => NOW,
+    log: () => undefined,
+    github: after.github,
+    readManifest: async () => body,
+    dispatch: later.run,
+  });
+  expect(later.posted()).toBe(JSON.stringify(buildDispatchRequest()));
+  expect(afterResult).toEqual({ action: 'alarm', issueNumber: 1 });
+  expect(after.issues[0]?.state).toBe('open');
+  expect(after.issues[0]?.body).toContain('Seneste run-id: 99');
+  expect(after.issues[0]?.body).not.toContain('under 1 time');
+}
+
+describe('untrusted published modelRunAt', () => {
+  it('forces a build and opens the alarm when modelRunAt is missing, cooling down at 59 min but not at 61 min', async () => {
+    const body = {
+      generatedAt: at(0),
+      tiles: [{ id: 'r0c2', kind: 'current' }],
+    };
+    const parsed = clocksFromManifest(body);
+    expect(parsed.clocks).toEqual([]);
+    const age = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: parsed.present,
+      modelRunAts: parsed.clocks,
+      forceMs: WATCHDOG_FORCE_MS,
+      staleMs: WATCHDOG_ALARM_MS,
+    });
+    expect(age.missing).toBe(true);
+    expect(age.ageMs).toBeNull();
+    expect(age.force).toBe(true);
+    expect(age.stale).toBe(true);
+    await expectUntrustedClock(body);
+  });
+
+  it('forces a build and opens the alarm when modelRunAt is unparseable, cooling down at 59 min but not at 61 min', async () => {
+    const body = {
+      generatedAt: at(0),
+      tiles: [{ id: 'r0c2', kind: 'current', modelRunAt: 'not-a-time' }],
+    };
+    const parsed = clocksFromManifest(body);
+    expect(parsed.clocks).toEqual([
+      { modelRunAt: 'not-a-time', id: 'r0c2', kind: 'current', reused: false },
+    ]);
+    const age = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: parsed.present,
+      modelRunAts: parsed.clocks,
+      forceMs: WATCHDOG_FORCE_MS,
+      staleMs: WATCHDOG_ALARM_MS,
+    });
+    expect(Number.isNaN(Date.parse('not-a-time'))).toBe(true);
+    expect(age.missing).toBe(true);
+    expect(age.ageMs).toBeNull();
+    expect(age.force).toBe(true);
+    expect(age.stale).toBe(true);
+    await expectUntrustedClock(body);
+  });
+
+  it('forces a build and opens the alarm when modelRunAt is in the future, cooling down at 59 min but not at 61 min', async () => {
+    const modelRunAt = new Date(NOW + MINUTE).toISOString();
+    const body = {
+      generatedAt: at(0),
+      tiles: [{ id: 'r0c2', kind: 'wind', modelRunAt }],
+    };
+    const parsed = clocksFromManifest(body);
+    expect(parsed.clocks.map((clock) => clock.modelRunAt)).toEqual([modelRunAt]);
+    const age = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: parsed.present,
+      modelRunAts: parsed.clocks,
+      forceMs: WATCHDOG_FORCE_MS,
+      staleMs: WATCHDOG_ALARM_MS,
+    });
+    expect(age.missing).toBe(false);
+    expect(age.ageMs).toBe(-MINUTE);
+    expect(age.ageMs).toBeLessThan(WATCHDOG_FORCE_MS);
+    expect(age.force).toBe(true);
+    expect(age.stale).toBe(true);
+    await expectUntrustedClock(body);
+  });
+});
+
 describe('watchdog actions', () => {
   it('plans one open issue and closes it when the data is fresh again', () => {
     expect(
@@ -428,8 +668,8 @@ describe('watchdog actions', () => {
     })).toContain('Seneste run-id: 55');
   });
 
-  it('starts nothing while a build is queued and starts when the last start is at least 3 hours ago', () => {
-    expect(WATCHDOG_COOLDOWN_MS).toBe(3 * HOUR);
+  it('starts nothing while a build is queued and starts when the last start is at least 1 hour ago', () => {
+    expect(WATCHDOG_COOLDOWN_MS).toBe(HOUR);
     expect(
       chooseBuildRun({
         stale: true,
@@ -460,7 +700,7 @@ describe('watchdog actions', () => {
     expect(chooseBuildRun({ stale: false, nowMs: NOW, runs: [] })).toEqual({ action: 'none', runId: null });
   });
 
-  it('cools down for 3 hours after the latest forced dispatch, not after scheduled runs', () => {
+  it('cools down for 1 hour after the latest forced dispatch, not after scheduled runs', () => {
     const cooled = chooseBuildRun({
       stale: true,
       nowMs: NOW,
@@ -472,7 +712,7 @@ describe('watchdog actions', () => {
           force: true,
           conclusion: 'success',
           createdAt: at(4 * HOUR),
-          startedAt: at(HOUR),
+          startedAt: at(30 * MINUTE),
         },
       ],
     });
@@ -533,7 +773,7 @@ describe('watchdog actions', () => {
             force: true,
             conclusion: 'success',
             createdAt: at(HOUR),
-            startedAt: at(HOUR),
+            startedAt: at(30 * MINUTE),
           },
         ],
       }),
@@ -662,7 +902,7 @@ describe('watchdog actions', () => {
       dispatch: async () => ({
         runId: '15',
         conclusion: 'cooldown',
-        error: 'cooldown: seneste tvungne build-deploy run 15 startede for under 3 timer siden',
+        error: 'cooldown: seneste tvungne build-deploy run 15 startede for under 1 time siden',
       }),
     });
     expect(result.action).toBe('alarm');
@@ -701,7 +941,7 @@ describe('watchdog actions', () => {
                   status: 'completed',
                   conclusion: 'success',
                   created_at: at(4 * HOUR),
-                  run_started_at: at(HOUR),
+                  run_started_at: at(30 * MINUTE),
                   event: 'workflow_dispatch',
                   display_title: 'watchdog-force',
                 },

@@ -1,7 +1,7 @@
 name: build-deploy
 
 # The runs list has no workflow inputs. This name marks a watchdog force=true
-# dispatch so the 3 hour cooldown can ignore schedules and failed builds.
+# dispatch so the 1 hour cooldown can ignore schedules and failed builds.
 run-name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force == 'true' && 'watchdog-force' || github.workflow }}
 
 on:
