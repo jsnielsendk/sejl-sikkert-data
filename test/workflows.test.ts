@@ -99,8 +99,11 @@ describe('GitHub workflows', () => {
     expect(text).toContain(
       "if: github.event_name == 'workflow_dispatch' && github.event.inputs.scenario == 'stale-test'",
     );
+    expect(text).toContain('older than 4 hours');
     expect(script).toContain('Pages-data ældre end 6 t');
     expect(script).toContain('pages-stale');
+    expect(script).toContain('WATCHDOG_FORCE_MS');
+    expect(script).toContain('WATCHDOG_ALARM_MS');
     expect(script).toContain("inputs: { force: 'true' }");
     const liveAt = text.indexOf('\n  live:');
     const staleAt = text.indexOf('\n  stale-test:');

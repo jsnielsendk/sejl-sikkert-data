@@ -13,7 +13,9 @@ import {
   selectWatchdogJob,
   STALE_ISSUE_TITLE,
   staleIssueBody,
+  WATCHDOG_ALARM_MS,
   WATCHDOG_COOLDOWN_MS,
+  WATCHDOG_FORCE_MS,
   type Github,
 } from '../scripts/watchdog';
 
@@ -73,6 +75,7 @@ describe('watchdog age', () => {
       modelRunAts: [{ modelRunAt: at(STALE_WARN_MS), id: 'r0c2', kind: 'current' }],
     });
     expect(fresh.stale).toBe(false);
+    expect(fresh.force).toBe(true);
     expect(fresh.ageMs).toBe(STALE_WARN_MS);
 
     const inside = decideWatchdogAge({
@@ -81,6 +84,7 @@ describe('watchdog age', () => {
       modelRunAts: [{ modelRunAt: at(5 * HOUR), id: 'r1c0', kind: 'wind' }],
     });
     expect(inside.stale).toBe(false);
+    expect(inside.force).toBe(true);
 
     const stale = decideWatchdogAge({
       nowMs: NOW,
@@ -88,6 +92,7 @@ describe('watchdog age', () => {
       modelRunAts: [{ modelRunAt: at(STALE_WARN_MS + 1), id: 'r0c2', kind: 'current' }],
     });
     expect(stale.stale).toBe(true);
+    expect(stale.force).toBe(true);
     expect(stale.ageMs).toBe(STALE_WARN_MS + 1);
     expect(stale.oldest?.id).toBe('r0c2');
     expect(stale.reason).toContain('older than 6 hours');
@@ -142,6 +147,254 @@ describe('watchdog age', () => {
     });
     expect(runsOnly.clocks.map((clock) => clock.modelRunAt)).toEqual([at(9 * HOUR)]);
     expect(clocksFromManifest(null).present).toBe(false);
+  });
+});
+
+describe('watchdog force and alarm thresholds', () => {
+  it('does not force a build when the oldest modelRunAt is 3h59', async () => {
+    expect(WATCHDOG_FORCE_MS).toBe(4 * HOUR);
+    expect(WATCHDOG_ALARM_MS).toBe(6 * HOUR);
+    const age = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: true,
+      modelRunAts: [{ modelRunAt: at(3 * HOUR + 59 * 60 * 1000), id: 'r0c2', kind: 'current' }],
+    });
+    expect(age.force).toBe(false);
+    expect(age.stale).toBe(false);
+
+    const { github, issues } = githubFake();
+    let dispatched = false;
+    const result = await runWatchdog({
+      scenario: 'live',
+      nowMs: NOW,
+      runId: 'watch-359',
+      clock: () => NOW,
+      log: () => undefined,
+      github,
+      readManifest: async () => ({
+        generatedAt: at(HOUR),
+        tiles: [{ id: 'r0c2', kind: 'current', modelRunAt: at(3 * HOUR + 59 * 60 * 1000) }],
+      }),
+      dispatch: async () => {
+        dispatched = true;
+        return { runId: '1', conclusion: 'success', error: null };
+      },
+    });
+    expect(result).toEqual({ action: 'fresh', issueNumber: null });
+    expect(dispatched).toBe(false);
+    expect(issues).toEqual([]);
+  });
+
+  it('forces a build at 4h01 and does not open the pages-stale issue when DMI has no newer run', async () => {
+    const ageMs = 4 * HOUR + 60 * 1000;
+    const age = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: true,
+      modelRunAts: [{ modelRunAt: at(ageMs), id: 'r0c2', kind: 'current' }],
+    });
+    expect(age.force).toBe(true);
+    expect(age.stale).toBe(false);
+
+    const calls: string[] = [];
+    let posted = '';
+    let lists = 0;
+    const { github, issues } = githubFake();
+    const result = await runWatchdog({
+      scenario: 'live',
+      nowMs: NOW,
+      runId: 'watch-401',
+      clock: () => NOW,
+      log: () => undefined,
+      github,
+      readManifest: async () => ({
+        generatedAt: at(0),
+        tiles: [{ id: 'r0c2', kind: 'current', modelRunAt: at(ageMs) }],
+      }),
+      dispatch: () =>
+        dispatchBuild({
+          token: 'token',
+          repository: 'jsnielsendk/sejl-sikkert-data',
+          stale: true,
+          nowMs: () => NOW,
+          pollMs: 1_000,
+          waitMs: 5_000,
+          log: () => undefined,
+          sleepImpl: async () => undefined,
+          fetchImpl: (url, init) => {
+            const href = String(url);
+            calls.push(`${init?.method ?? 'GET'} ${href}`);
+            if ((init?.method ?? 'GET') === 'POST') {
+              posted = String(init?.body ?? '');
+              return Promise.resolve(new Response(null, { status: 204 }));
+            }
+            if (href.endsWith('/runs?per_page=10')) {
+              lists += 1;
+              const runs =
+                lists === 1
+                  ? [
+                      {
+                        id: 11,
+                        status: 'completed',
+                        conclusion: 'success',
+                        created_at: at(0.5 * HOUR),
+                        run_started_at: at(0.5 * HOUR),
+                        event: 'schedule',
+                      },
+                      {
+                        id: 8,
+                        status: 'completed',
+                        conclusion: 'success',
+                        created_at: at(WATCHDOG_COOLDOWN_MS),
+                        run_started_at: at(WATCHDOG_COOLDOWN_MS),
+                        event: 'workflow_dispatch',
+                        display_title: 'watchdog-force',
+                      },
+                    ]
+                  : [
+                      {
+                        id: 99,
+                        status: 'completed',
+                        conclusion: 'success',
+                        created_at: new Date(NOW).toISOString(),
+                        run_started_at: new Date(NOW).toISOString(),
+                        event: 'workflow_dispatch',
+                        display_title: 'watchdog-force',
+                      },
+                    ];
+              return Promise.resolve(new Response(JSON.stringify({ workflow_runs: runs }), { status: 200 }));
+            }
+            if (href.endsWith('/actions/runs/99')) {
+              return Promise.resolve(
+                new Response(JSON.stringify({ status: 'completed', conclusion: 'success' }), { status: 200 }),
+              );
+            }
+            return Promise.resolve(new Response('no', { status: 500 }));
+          },
+        }),
+    });
+    expect(posted).toBe(JSON.stringify(buildDispatchRequest()));
+    expect(calls.some((call) => call.startsWith('POST'))).toBe(true);
+    expect(result).toEqual({ action: 'forced', issueNumber: null });
+    expect(issues).toEqual([]);
+  });
+
+  it('does not force at 4h01 while a successful watchdog-force is inside the 3 hour cooldown', async () => {
+    const calls: string[] = [];
+    const { github, issues } = githubFake();
+    const result = await runWatchdog({
+      scenario: 'live',
+      nowMs: NOW,
+      runId: 'watch-401-cd',
+      clock: () => NOW,
+      log: () => undefined,
+      github,
+      readManifest: async () => ({
+        generatedAt: at(0),
+        tiles: [{ id: 'r0c2', kind: 'current', modelRunAt: at(4 * HOUR + 60 * 1000) }],
+      }),
+      dispatch: () =>
+        dispatchBuild({
+          token: 'token',
+          repository: 'jsnielsendk/sejl-sikkert-data',
+          stale: true,
+          nowMs: () => NOW,
+          log: () => undefined,
+          sleepImpl: async () => undefined,
+          fetchImpl: (url, init) => {
+            calls.push(`${init?.method ?? 'GET'} ${String(url)}`);
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  workflow_runs: [
+                    {
+                      id: 11,
+                      status: 'completed',
+                      conclusion: 'success',
+                      created_at: at(0.5 * HOUR),
+                      run_started_at: at(0.5 * HOUR),
+                      event: 'schedule',
+                    },
+                    {
+                      id: 15,
+                      status: 'completed',
+                      conclusion: 'success',
+                      created_at: at(HOUR),
+                      run_started_at: at(HOUR),
+                      event: 'workflow_dispatch',
+                      display_title: 'watchdog-force',
+                    },
+                  ],
+                }),
+                { status: 200 },
+              ),
+            );
+          },
+        }),
+    });
+    expect(result).toEqual({ action: 'cooldown', issueNumber: null });
+    expect(calls.some((call) => call.startsWith('POST'))).toBe(false);
+    expect(issues).toEqual([]);
+  });
+
+  it('opens the pages-stale issue when modelRunAt is 6h01', async () => {
+    const age = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: true,
+      modelRunAts: [{ modelRunAt: at(6 * HOUR + 60 * 1000), id: 'r0c2', kind: 'current' }],
+    });
+    expect(age.stale).toBe(true);
+    expect(age.force).toBe(true);
+
+    const { github, issues } = githubFake();
+    let dispatched = false;
+    const result = await runWatchdog({
+      scenario: 'live',
+      nowMs: NOW,
+      runId: 'watch-601',
+      clock: () => NOW,
+      log: () => undefined,
+      github,
+      readManifest: async () => ({
+        generatedAt: at(0),
+        tiles: [{ id: 'r0c2', kind: 'current', modelRunAt: at(6 * HOUR + 60 * 1000) }],
+      }),
+      dispatch: async () => {
+        dispatched = true;
+        return { runId: '61', conclusion: 'success', error: null };
+      },
+    });
+    expect(dispatched).toBe(true);
+    expect(result.action).toBe('alarm');
+    expect(issues).toHaveLength(1);
+    expect(issues[0]?.title).toBe(STALE_ISSUE_TITLE);
+    expect(issues[0]?.state).toBe('open');
+    expect(issues[0]?.body).toContain('Pages-data er ældre end 6 timer.');
+    expect(issues[0]?.body).toContain('Seneste run-id: 61');
+  });
+
+  it('closes the pages-stale issue when the data is fresh again', async () => {
+    const { github, issues, comments } = githubFake([3]);
+    let dispatched = false;
+    const result = await runWatchdog({
+      scenario: 'live',
+      nowMs: NOW,
+      runId: 'watch-fresh',
+      clock: () => NOW,
+      log: () => undefined,
+      github,
+      readManifest: async () => ({
+        generatedAt: at(0),
+        tiles: [{ id: 'r0c2', kind: 'current', modelRunAt: at(HOUR) }],
+      }),
+      dispatch: async () => {
+        dispatched = true;
+        return { runId: '1', conclusion: 'success', error: null };
+      },
+    });
+    expect(result).toEqual({ action: 'fresh', issueNumber: null });
+    expect(dispatched).toBe(false);
+    expect(issues.find((issue) => issue.number === 3)?.state).toBe('closed');
+    expect(comments[0]).toContain('under 6 timer');
   });
 });
 

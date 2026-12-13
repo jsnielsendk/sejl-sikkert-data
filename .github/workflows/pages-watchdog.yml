@@ -2,6 +2,7 @@ name: pages-watchdog
 
 # GitHub's schedule cron drops slots, so this job checks the published manifest
 # every hour at minute 7 (the build slots are :17 and :47).
+# Older than 4 hours forces build-deploy. The pages-stale issue opens only after 6 hours.
 # Cloudflare Cron replaces this workflow when Jacob's Cloudflare account exists, by 15 January 2027.
 # Do not create that account or add secrets here. The token is GITHUB_TOKEN.
 
@@ -61,7 +62,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - name: Check modelRunAt and start a build when it is older than 6 hours
+      - name: Check modelRunAt and start a build when it is older than 4 hours
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}

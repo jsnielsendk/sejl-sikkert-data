@@ -1,7 +1,8 @@
 /**
  * Hourly Pages watchdog.
- * Reads the published manifest. When the oldest modelRunAt is older than six
+ * Reads the published manifest. When the oldest modelRunAt is older than four
  * hours, or the manifest is missing, starts build-deploy with GITHUB_TOKEN.
+ * The pages-stale issue opens only when that clock is older than six hours.
  * After that attempt, one open issue tracks data that is still too old.
  * Cloudflare Cron replaces this workflow once Jacob's account exists.
  */
@@ -10,11 +11,16 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { PAGES_MANIFEST_URL } from '../src/config.ts';
-import { STALE_WARN_MS, publishedManifestUrl } from './manifestFreshness.ts';
+import { STALE_WARN_MS, WATCHDOG_FORCE_MS, publishedManifestUrl } from './manifestFreshness.ts';
+
+export { WATCHDOG_FORCE_MS };
 
 export const STALE_ISSUE_TITLE = 'Pages-data ældre end 6 t';
 
 export const STALE_LABEL = 'pages-stale';
+
+/** Pages-stale opens only when the oldest modelRunAt is older than this. Exactly six hours stays closed. */
+export const WATCHDOG_ALARM_MS = STALE_WARN_MS;
 
 /** Do not force another build-deploy until this long after the previous successful force. */
 export const WATCHDOG_COOLDOWN_MS = 3 * 60 * 60 * 1000;
@@ -51,7 +57,10 @@ export type ModelClock = {
 };
 
 export type WatchdogAge = {
+  /** Older than WATCHDOG_ALARM_MS (6 h). Opens or keeps the pages-stale issue. */
   stale: boolean;
+  /** Older than WATCHDOG_FORCE_MS (4 h), or the clock is missing or in the future. Starts build-deploy. */
+  force: boolean;
   missing: boolean;
   ageMs: number | null;
   modelRunAt: string | null;
@@ -104,18 +113,23 @@ export function clocksFromManifest(body: unknown): {
 /**
  * The watched clock is the oldest tile modelRunAt. The app rejects Pages when
  * any used tile's modelRunAt is older than 12 hours, so one reused tile counts.
- * Exactly six hours is still fresh. A missing manifest or an unreadable clock is stale.
+ * Exactly four hours does not force a build. Exactly six hours does not open
+ * the pages-stale issue. A missing manifest or an unreadable clock forces a
+ * build and counts as stale.
  */
 export function decideWatchdogAge(input: {
   nowMs: number;
   manifestPresent: boolean;
   modelRunAts: readonly ManifestClock[];
   staleMs?: number;
+  forceMs?: number;
 }): WatchdogAge {
-  const staleMs = input.staleMs ?? STALE_WARN_MS;
+  const staleMs = input.staleMs ?? WATCHDOG_ALARM_MS;
+  const forceMs = input.forceMs ?? WATCHDOG_FORCE_MS;
   if (!input.manifestPresent) {
     return {
       stale: true,
+      force: true,
       missing: true,
       ageMs: null,
       modelRunAt: null,
@@ -139,6 +153,7 @@ export function decideWatchdogAge(input: {
   if (clocks.length === 0) {
     return {
       stale: true,
+      force: true,
       missing: true,
       ageMs: null,
       modelRunAt: null,
@@ -150,6 +165,7 @@ export function decideWatchdogAge(input: {
   if (future) {
     return {
       stale: true,
+      force: true,
       missing: false,
       ageMs: future.ageMs,
       modelRunAt: future.modelRunAt,
@@ -159,15 +175,23 @@ export function decideWatchdogAge(input: {
   }
   const oldest = clocks.reduce((left, right) => (left.ageMs >= right.ageMs ? left : right));
   const stale = oldest.ageMs > staleMs;
+  const force = stale || oldest.ageMs > forceMs;
+  let reason: string;
+  if (stale) {
+    reason = `modelRunAt older than 6 hours ageMs=${oldest.ageMs} modelRunAt=${oldest.modelRunAt}`;
+  } else if (force) {
+    reason = `modelRunAt older than 4 hours ageMs=${oldest.ageMs} modelRunAt=${oldest.modelRunAt}`;
+  } else {
+    reason = `modelRunAt within 4 hours ageMs=${oldest.ageMs} modelRunAt=${oldest.modelRunAt}`;
+  }
   return {
     stale,
+    force,
     missing: false,
     ageMs: oldest.ageMs,
     modelRunAt: oldest.modelRunAt,
     oldest,
-    reason: stale
-      ? `modelRunAt older than 6 hours ageMs=${oldest.ageMs} modelRunAt=${oldest.modelRunAt}`
-      : `modelRunAt within 6 hours ageMs=${oldest.ageMs} modelRunAt=${oldest.modelRunAt}`,
+    reason,
   };
 }
 
@@ -268,7 +292,10 @@ function runStartMs(run: ListedRun): number | null {
  * from the latest forced workflow_dispatch, not from scheduled runs. A schedule
  * that skips the build still starts about every 90 minutes, so counting it would
  * keep the cooldown alive and the watchdog would never force a rebuild.
- * A fresh manifest starts nothing. A failed build does not keep the cooldown.
+ * `stale` means a build is due: the oldest modelRunAt is older than
+ * WATCHDOG_FORCE_MS, or the manifest is missing. It is not the 6 h alarm.
+ * A clock inside four hours starts nothing. A failed build does not keep the cooldown.
+ * A successful force still counts when DMI has not published a newer model run.
  */
 export function chooseBuildRun(input: {
   stale: boolean;
@@ -364,7 +391,7 @@ export async function runWatchdog(input: {
   const github = input.github;
 
   if (input.scenario === 'stale-test') {
-    const modelRunAt = new Date(input.nowMs - STALE_WARN_MS - 60 * 60 * 1000).toISOString();
+    const modelRunAt = new Date(input.nowMs - WATCHDOG_ALARM_MS - 60 * 60 * 1000).toISOString();
     const age = decideWatchdogAge({
       nowMs: input.nowMs,
       manifestPresent: true,
@@ -418,7 +445,7 @@ export async function runWatchdog(input: {
     modelRunAts: first.clocks,
   });
   log(age.reason);
-  if (!age.stale) {
+  if (!age.force) {
     const open = await github.listOpenStale();
     await applyOps(
       github,
@@ -471,7 +498,14 @@ export async function runWatchdog(input: {
       }),
       log,
     );
-    return { action: 'recovered', issueNumber: null };
+    if (age.stale) {
+      return { action: 'recovered', issueNumber: null };
+    }
+    // A 4 h force that still has no newer DMI run stays under the 6 h alarm.
+    return {
+      action: attempt.conclusion === 'cooldown' ? 'cooldown' : 'forced',
+      issueNumber: null,
+    };
   }
   const errorText = after.missing
     ? `manifest mangler efter watchdog-forsøget. ${attempt.error ?? ''}`.trim()
@@ -851,6 +885,8 @@ async function main(): Promise<void> {
       dispatchBuild({
         token,
         repository,
+        // runWatchdog only reaches this once the 4 h force threshold is crossed.
+        // The 3 h cooldown still applies inside dispatchBuild.
         stale: true,
         log: (line) => console.log(line),
       }),
