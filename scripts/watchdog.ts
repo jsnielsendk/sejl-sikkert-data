@@ -22,8 +22,8 @@ export const STALE_LABEL = 'pages-stale';
 /** Pages-stale opens only when the oldest modelRunAt is older than this. Exactly six hours stays closed. */
 export const WATCHDOG_ALARM_MS = STALE_WARN_MS;
 
-/** Do not force another build-deploy until this long after the previous successful force. */
-export const WATCHDOG_COOLDOWN_MS = 3 * 60 * 60 * 1000;
+/** Do not force another build-deploy until one hour after the previous successful force. */
+export const WATCHDOG_COOLDOWN_MS = 1 * 60 * 60 * 1000;
 
 /** display_title of a build-deploy run started with force=true. */
 export const WATCHDOG_FORCE_TITLE = 'watchdog-force';
@@ -767,7 +767,7 @@ export async function dispatchBuild(input: {
     return {
       runId: choice.runId === null ? null : String(choice.runId),
       conclusion: 'cooldown',
-      error: `cooldown: seneste tvungne build-deploy run ${choice.runId} startede for under 3 timer siden`,
+      error: `cooldown: seneste tvungne build-deploy run ${choice.runId} startede for under 1 time siden`,
     };
   }
 
@@ -886,7 +886,7 @@ async function main(): Promise<void> {
         token,
         repository,
         // runWatchdog only reaches this once the 4 h force threshold is crossed.
-        // The 3 h cooldown still applies inside dispatchBuild.
+        // The 1 h cooldown still applies inside dispatchBuild.
         stale: true,
         log: (line) => console.log(line),
       }),
