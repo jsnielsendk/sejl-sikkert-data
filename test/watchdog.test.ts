@@ -400,6 +400,227 @@ describe('watchdog force and alarm thresholds', () => {
   });
 });
 
+describe('published clock on 13 Dec', () => {
+  const modelRunAt = '2026-12-13T12:00:00.000Z';
+  const generatedAt = '2026-12-13T16:12:34.518Z';
+  const bakedAgeMs = 15_154_518;
+  const forceStarted = '2026-12-13T15:53:18Z';
+  const evening = Date.parse('2026-12-13T21:30:00.000Z');
+
+  function publishedManifest(): Record<string, unknown> {
+    return {
+      generatedAt,
+      tiles: [
+        { id: 'r0c0', kind: 'wind', modelRunAt, ageMs: bakedAgeMs },
+        { id: 'r0c2', kind: 'current', modelRunAt, ageMs: bakedAgeMs },
+      ],
+      modelRuns: [
+        { kind: 'wind', model: 'harmonie_dini_sf', modelRunAt },
+        { kind: 'current', model: 'dkss_nsbs', modelRunAt },
+      ],
+    };
+  }
+
+  function forceRun(id: number, startedAt: string): Record<string, unknown> {
+    return {
+      id,
+      status: 'completed',
+      conclusion: 'success',
+      created_at: startedAt,
+      run_started_at: startedAt,
+      event: 'workflow_dispatch',
+      display_title: 'watchdog-force',
+    };
+  }
+
+  function watch(input: { nowMs: number; runs: Record<string, unknown>[] }) {
+    let posted = '';
+    let lists = 0;
+    const dispatch = () =>
+      dispatchBuild({
+        token: 'token',
+        repository: 'jsnielsendk/sejl-sikkert-data',
+        stale: true,
+        nowMs: () => input.nowMs,
+        pollMs: 1_000,
+        waitMs: 5_000,
+        log: () => undefined,
+        sleepImpl: async () => undefined,
+        fetchImpl: (url, init) => {
+          const href = String(url);
+          if ((init?.method ?? 'GET') === 'POST') {
+            posted = String(init?.body ?? '');
+            return Promise.resolve(new Response(null, { status: 204 }));
+          }
+          if (href.endsWith('/runs?per_page=10')) {
+            lists += 1;
+            const payload =
+              lists === 1
+                ? input.runs
+                : [forceRun(99, new Date(input.nowMs).toISOString()), ...input.runs];
+            return Promise.resolve(new Response(JSON.stringify({ workflow_runs: payload }), { status: 200 }));
+          }
+          if (href.endsWith('/actions/runs/99')) {
+            return Promise.resolve(
+              new Response(JSON.stringify({ status: 'completed', conclusion: 'success' }), { status: 200 }),
+            );
+          }
+          return Promise.resolve(new Response('no', { status: 500 }));
+        },
+      });
+    return {
+      posted: () => posted,
+      run: (github: Github) =>
+        runWatchdog({
+          scenario: 'live',
+          nowMs: input.nowMs,
+          runId: 'watch-13dec',
+          clock: () => input.nowMs,
+          log: () => undefined,
+          github,
+          readManifest: async () => publishedManifest(),
+          dispatch,
+        }),
+    };
+  }
+
+  it('ages modelRunAt from now and ignores the age baked into the manifest', () => {
+    const parsed = clocksFromManifest(publishedManifest());
+    expect(parsed.present).toBe(true);
+    expect(parsed.clocks.map((clock) => clock.modelRunAt)).toEqual([modelRunAt, modelRunAt]);
+    const age = decideWatchdogAge({
+      nowMs: evening,
+      manifestPresent: parsed.present,
+      modelRunAts: parsed.clocks,
+    });
+    expect(age.modelRunAt).toBe(modelRunAt);
+    expect(age.ageMs).toBe(evening - Date.parse(modelRunAt));
+    expect(age.ageMs).not.toBe(bakedAgeMs);
+    expect(age.ageMs).toBeGreaterThan(WATCHDOG_ALARM_MS);
+    expect(age.force).toBe(true);
+    expect(age.stale).toBe(true);
+  });
+
+  it('stops cooling down the 15:53Z force by 21:30Z and still blocks a slot 16 minutes later', () => {
+    const forced = {
+      id: 49130502249,
+      status: 'completed',
+      event: 'workflow_dispatch' as const,
+      force: true,
+      conclusion: 'success' as const,
+      createdAt: forceStarted,
+      startedAt: forceStarted,
+    };
+    const scheduled = {
+      id: 49121571159,
+      status: 'completed',
+      event: 'schedule' as const,
+      force: false,
+      conclusion: 'success' as const,
+      createdAt: '2026-12-13T14:28:02Z',
+      startedAt: '2026-12-13T14:28:02Z',
+    };
+    expect(evening - Date.parse(forceStarted)).toBeGreaterThan(WATCHDOG_COOLDOWN_MS);
+    expect(chooseBuildRun({ stale: true, nowMs: evening, runs: [scheduled, forced] })).toEqual({
+      action: 'start',
+      runId: null,
+    });
+
+    const during = Date.parse('2026-12-13T16:30:00.000Z');
+    expect(during - Date.parse(forceStarted)).toBeLessThan(WATCHDOG_COOLDOWN_MS);
+    expect(chooseBuildRun({ stale: true, nowMs: during, runs: [forced] })).toEqual({
+      action: 'cooldown',
+      runId: 49130502249,
+    });
+
+    const slot = Date.parse('2026-12-13T21:07:00.000Z');
+    const backup = Date.parse('2026-12-13T21:23:00.000Z');
+    expect(backup - slot).toBe(16 * MINUTE);
+    expect(backup - slot).toBeLessThan(WATCHDOG_COOLDOWN_MS);
+    expect(
+      chooseBuildRun({
+        stale: true,
+        nowMs: backup,
+        runs: [
+          {
+            id: 50,
+            status: 'completed',
+            event: 'workflow_dispatch',
+            force: true,
+            conclusion: 'success',
+            createdAt: new Date(slot).toISOString(),
+            startedAt: new Date(slot).toISOString(),
+          },
+        ],
+      }),
+    ).toEqual({ action: 'cooldown', runId: 50 });
+  });
+
+  it('forces again and opens the pages-stale issue when 12:00Z is still published at 21:30Z', async () => {
+    const probe = watch({
+      nowMs: evening,
+      runs: [
+        forceRun(49130502249, forceStarted),
+        {
+          id: 49121571159,
+          status: 'completed',
+          conclusion: 'success',
+          created_at: '2026-12-13T14:28:02Z',
+          run_started_at: '2026-12-13T14:28:02Z',
+          event: 'schedule',
+          display_title: 'build-deploy',
+        },
+      ],
+    });
+    const { github, issues } = githubFake();
+    const result = await probe.run(github);
+    expect(probe.posted()).toBe(JSON.stringify(buildDispatchRequest()));
+    expect(result).toEqual({ action: 'alarm', issueNumber: 1 });
+    expect(issues).toHaveLength(1);
+    expect(issues[0]?.state).toBe('open');
+    expect(issues[0]?.title).toBe(STALE_ISSUE_TITLE);
+    expect(issues[0]?.body).toContain('Pages-data er ældre end 6 timer.');
+    expect(issues[0]?.body).toContain(modelRunAt);
+    expect(issues[0]?.body).toContain('Seneste run-id: 99');
+  });
+
+  it('opens the pages-stale issue during cooldown once modelRunAt is older than 6 hours', async () => {
+    const now = Date.parse('2026-12-13T18:20:00.000Z');
+    const started = '2026-12-13T17:50:00Z';
+    expect(now - Date.parse(modelRunAt)).toBeGreaterThan(WATCHDOG_ALARM_MS);
+    expect(now - Date.parse(started)).toBeLessThan(WATCHDOG_COOLDOWN_MS);
+    const probe = watch({ nowMs: now, runs: [forceRun(15, started)] });
+    const { github, issues } = githubFake();
+    const result = await probe.run(github);
+    expect(probe.posted()).toBe('');
+    expect(result).toEqual({ action: 'alarm', issueNumber: 1 });
+    expect(issues[0]?.state).toBe('open');
+    expect(issues[0]?.body).toContain('Seneste run-id: 15');
+    expect(issues[0]?.body).toContain('under 1 time');
+  });
+
+  it('forces at 4.2 hours and does not open the pages-stale issue', async () => {
+    const now = Date.parse('2026-12-13T16:13:04.599Z');
+    const age = decideWatchdogAge({
+      nowMs: now,
+      manifestPresent: true,
+      modelRunAts: [{ modelRunAt, id: 'r0c2', kind: 'current' }],
+    });
+    expect(age.ageMs).toBe(now - Date.parse(modelRunAt));
+    expect(age.force).toBe(true);
+    expect(age.stale).toBe(false);
+    const probe = watch({
+      nowMs: now,
+      runs: [forceRun(8, '2026-12-13T12:00:00Z')],
+    });
+    const { github, issues } = githubFake();
+    const result = await probe.run(github);
+    expect(probe.posted()).toBe(JSON.stringify(buildDispatchRequest()));
+    expect(result).toEqual({ action: 'forced', issueNumber: null });
+    expect(issues).toEqual([]);
+  });
+});
+
 function workflowRun(input: { id: number; ageMs: number; event: string; title?: string }): Record<string, unknown> {
   return {
     id: input.id,

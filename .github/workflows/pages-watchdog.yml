@@ -1,7 +1,11 @@
 name: pages-watchdog
 
-# GitHub's schedule cron drops slots, so this job checks the published manifest
-# every hour at minute 7 (the build slots are :17 and :47).
+# GitHub drops scheduled slots. A single minute each hour stayed silent for many
+# hours on 13 Dec (only 01:07Z and 15:53Z), so neither the 4 hour force nor the
+# 6 hour pages-stale issue ran. Minute 7 stays, with backups at :23, :37 and :53,
+# away from :00 and the build slots :17 and :47. Changing this cron list
+# re-registers the schedule. Extra runs only read the published manifest.
+# The 1 hour cooldown still caps forced builds, so DMI is not called more often.
 # Older than 4 hours forces build-deploy. The pages-stale issue opens only after 6 hours.
 # Cloudflare Cron replaces this workflow when Jacob's Cloudflare account exists, by 15 January 2027.
 # Do not create that account or add secrets here. The token is GITHUB_TOKEN.
@@ -9,6 +13,9 @@ name: pages-watchdog
 on:
   schedule:
     - cron: '7 * * * *'
+    - cron: '23 * * * *'
+    - cron: '37 * * * *'
+    - cron: '53 * * * *'
   workflow_dispatch:
     inputs:
       scenario:
