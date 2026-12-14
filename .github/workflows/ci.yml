@@ -18,6 +18,12 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run test
+      - name: Run pages-watchdog entry offline
+        env:
+          WATCHDOG_SCENARIO: offline
+          GITHUB_TOKEN: ''
+          GH_TOKEN: ''
+        run: node --experimental-strip-types scripts/watchdog.ts
       - name: actionlint
         run: |
           curl -sSfL -o actionlint.tar.gz "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"

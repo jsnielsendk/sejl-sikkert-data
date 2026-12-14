@@ -1393,7 +1393,102 @@ async function readLiveManifest(fetchImpl: FetchLike, nowMs: number, runId: stri
   return (await response.json()) as unknown;
 }
 
+function offlineRequestUrl(input: RequestInfo | URL): string {
+  if (typeof input === 'string') {
+    return input;
+  }
+  if (input instanceof URL) {
+    return input.href;
+  }
+  return input.url;
+}
+
+/**
+ * Load path for CI. `node --experimental-strip-types scripts/watchdog.ts` with
+ * WATCHDOG_SCENARIO=offline resolves this module graph, then decides on a
+ * fixture manifest and an in-memory DMI offer for the same run. The result is
+ * fresh, so nothing is fetched and no issue is opened or closed.
+ * Schedule and workflow_dispatch never set this scenario.
+ */
+async function runOfflineWatchdog(): Promise<void> {
+  const networkCalls: string[] = [];
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const target = offlineRequestUrl(input);
+    networkCalls.push(target);
+    throw new Error(`offline watchdog must not use the network: ${target}`);
+  };
+  const issueOps: string[] = [];
+  try {
+    const nowMs = Date.parse('2026-12-14T12:00:00.000Z');
+    const modelRunAt = '2026-12-14T02:30:00.000Z';
+    const manifest = {
+      generatedAt: '2026-12-14T12:00:00.000Z',
+      tiles: [{ id: 'r0c0', kind: 'wind' as const, model: 'harmonie_dini_sf', modelRunAt }],
+    };
+    const github: Github = {
+      listOpenStale: async () => [],
+      ensureLabel: async () => {
+        issueOps.push('ensureLabel');
+      },
+      createIssue: async () => {
+        issueOps.push('createIssue');
+        throw new Error('offline watchdog must not open issues');
+      },
+      updateIssue: async () => {
+        issueOps.push('updateIssue');
+        throw new Error('offline watchdog must not update issues');
+      },
+      comment: async () => {
+        issueOps.push('comment');
+        throw new Error('offline watchdog must not comment on issues');
+      },
+      closeIssue: async () => {
+        issueOps.push('closeIssue');
+        throw new Error('offline watchdog must not close issues');
+      },
+    };
+    const result = await runWatchdog({
+      scenario: 'live',
+      nowMs,
+      runId: 'offline',
+      clock: () => nowMs,
+      log: (line) => console.log(line),
+      github,
+      seenStore: {
+        async read() {
+          return {};
+        },
+        async write() {
+          issueOps.push('seen-write');
+        },
+      },
+      readManifest: async () => manifest,
+      readDmi: async () => [{ model: 'harmonie_dini_sf', modelRunAt, publishedAt: modelRunAt }],
+      dispatch: async () => {
+        throw new Error('offline watchdog must not dispatch a build');
+      },
+    });
+    if (networkCalls.length > 0) {
+      throw new Error(`offline watchdog called the network: ${networkCalls.join(', ')}`);
+    }
+    if (issueOps.length > 0) {
+      throw new Error(`offline watchdog touched issues: ${issueOps.join(', ')}`);
+    }
+    if (result.action !== 'fresh' || result.issueNumber !== null) {
+      throw new Error(`offline watchdog expected a fresh result, got ${JSON.stringify(result)}`);
+    }
+    console.log(JSON.stringify({ scenario: 'offline', loaded: true, ...result }));
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+}
+
 async function main(): Promise<void> {
+  if (process.env.WATCHDOG_SCENARIO === 'offline') {
+    await runOfflineWatchdog();
+    return;
+  }
   const scenario = process.env.WATCHDOG_SCENARIO === 'stale-test' ? 'stale-test' : 'live';
   const token = process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN ?? '';
   const repository = process.env.GITHUB_REPOSITORY ?? 'jsnielsendk/sejl-sikkert-data';
