@@ -40,6 +40,8 @@ jobs:
       # A forced-429 proof must not take the production lock.
       group: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force_429_tiles != '' && 'pages-data-proof' || 'pages-data' }}
       cancel-in-progress: false
+      # Documented concurrency key. actionlint 1.7.12 does not know it yet; see .github/actionlint.yaml.
+      queue: max
     if: github.event_name != 'issues' || (github.event.issue.title == 'build' && (github.event.issue.user.login == 'jsnielsendk' || github.event.issue.author_association == 'OWNER'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -107,6 +109,8 @@ jobs:
     concurrency:
       group: pages-data
       cancel-in-progress: false
+      # Documented concurrency key. actionlint 1.7.12 does not know it yet; see .github/actionlint.yaml.
+      queue: max
     needs: build
     if: needs.build.result == 'success' && needs.build.outputs.skip != 'true' && needs.build.outputs.proof != 'true'
     runs-on: ubuntu-latest

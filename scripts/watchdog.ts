@@ -1,26 +1,34 @@
 /**
  * Hourly Pages watchdog.
- * Reads the published manifest. When the oldest modelRunAt is older than four
- * hours, or the manifest is missing, starts build-deploy with GITHUB_TOKEN.
- * The pages-stale issue opens only when that clock is older than six hours.
- * After that attempt, one open issue tracks data that is still too old.
+ * Data is fresh when every collection in the manifest is on the newest run DMI
+ * offers. build-deploy is forced only when DMI has a newer run, or the manifest
+ * cannot be read. The pages-stale issue opens when a newer run has been
+ * published for longer than WATCHDOG_PUBLISH_LAG_MS, or a model run is older
+ * than WATCHDOG_RUN_AGE_MS. Both limits live in src/config.ts.
  * Cloudflare Cron replaces this workflow once Jacob's account exists.
  */
 
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { PAGES_MANIFEST_URL } from '../src/config.ts';
-import { STALE_WARN_MS, WATCHDOG_FORCE_MS, publishedManifestUrl } from './manifestFreshness.ts';
+import { PAGES_MANIFEST_URL, WATCHDOG_PUBLISH_LAG_MS, WATCHDOG_RUN_AGE_MS } from '../src/config.ts';
+import { latestInstanceRun } from './buildDecision.ts';
+import { publishedManifestUrl } from './manifestFreshness.ts';
+import { createSerialClient, defaultHttp, delay, type DmiHttp } from '../src/dmi/serial.ts';
 
-export { WATCHDOG_FORCE_MS };
+export { WATCHDOG_PUBLISH_LAG_MS, WATCHDOG_RUN_AGE_MS };
 
-export const STALE_ISSUE_TITLE = 'Pages-data ældre end 6 t';
+export const STALE_ISSUE_TITLE = 'Pages-data er ikke friske';
+
+/** Issues opened by the previous 6-hour rule. Still closed when the new rule holds. */
+export const STALE_ISSUE_TITLE_LEGACY = 'Pages-data ældre end 6 t';
+
+const STALE_TITLES = new Set([STALE_ISSUE_TITLE, STALE_ISSUE_TITLE_LEGACY]);
 
 export const STALE_LABEL = 'pages-stale';
 
-/** Pages-stale opens only when the oldest modelRunAt is older than this. Exactly six hours stays closed. */
-export const WATCHDOG_ALARM_MS = STALE_WARN_MS;
+/** State issue. Not an alarm. Remembers the first time a run was seen offered. */
+export const SEEN_ISSUE_TITLE = 'watchdog-dmi-seen';
 
 /** Do not force another build-deploy until one hour after the previous successful force. */
 export const WATCHDOG_COOLDOWN_MS = 1 * 60 * 60 * 1000;
@@ -56,16 +64,26 @@ export type ModelClock = {
   kind?: string;
 };
 
+export type WatchdogAlarm = 'publish-lag' | 'run-age';
+
+export type SeenUpdate = {
+  model: string;
+  modelRunAt: string;
+  at: string;
+};
+
 export type WatchdogAge = {
-  /** Older than WATCHDOG_ALARM_MS (6 h). Opens or keeps the pages-stale issue. */
+  /** Alarm (a) or (b), or the manifest clock cannot be read. Opens or keeps pages-stale. */
   stale: boolean;
-  /** Older than WATCHDOG_FORCE_MS (4 h), or the clock is missing or in the future. Starts build-deploy. */
+  /** DMI has a newer run than the manifest, or the clock is missing or in the future. */
   force: boolean;
   missing: boolean;
   ageMs: number | null;
   modelRunAt: string | null;
   oldest: ModelClock | null;
   reason: string;
+  alarms: WatchdogAlarm[];
+  seenUpdates: SeenUpdate[];
 };
 
 export type ManifestClock = {
@@ -73,6 +91,15 @@ export type ManifestClock = {
   id?: string;
   kind?: string;
   reused?: boolean;
+  model?: string;
+};
+
+export type DmiOffer = {
+  model: string;
+  /** Newest instance inside 24 hours, or null when this collection did not answer. */
+  modelRunAt: string | null;
+  /** STAC properties.created for that run, or null when it was not requested or not usable. */
+  publishedAt: string | null;
 };
 
 export function clocksFromManifest(body: unknown): {
@@ -100,42 +127,99 @@ export function clocksFromManifest(body: unknown): {
     if (typeof row.modelRunAt !== 'string' || row.modelRunAt.trim() === '') {
       continue;
     }
-    clocks.push({
+    const clock: ManifestClock = {
       modelRunAt: row.modelRunAt,
       id: typeof row.id === 'string' ? row.id : undefined,
       kind: row.kind === 'wind' || row.kind === 'current' ? row.kind : undefined,
       reused: row.reused === true,
-    });
+    };
+    if (typeof row.model === 'string' && row.model.trim() !== '') {
+      clock.model = row.model.trim();
+    }
+    clocks.push(clock);
   }
   return { present: true, generatedAt, clocks };
 }
 
+export type CollectionRun = {
+  model: string;
+  modelRunAt: string;
+};
+
+/** Oldest modelRunAt of each model named on tiles or modelRuns. */
+export function collectionsFromManifest(body: unknown): CollectionRun[] {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return [];
+  }
+  const record = body as Record<string, unknown>;
+  const rows = [
+    ...(Array.isArray(record.tiles) ? record.tiles : []),
+    ...(Array.isArray(record.modelRuns) ? record.modelRuns : []),
+  ];
+  const oldest = new Map<string, string>();
+  for (const item of rows) {
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const row = item as Record<string, unknown>;
+    const model = typeof row.model === 'string' ? row.model.trim() : '';
+    const modelRunAt = typeof row.modelRunAt === 'string' ? row.modelRunAt.trim() : '';
+    const parsed = Date.parse(modelRunAt);
+    if (model === '' || Number.isNaN(parsed)) {
+      continue;
+    }
+    const iso = new Date(parsed).toISOString();
+    const prev = oldest.get(model);
+    if (!prev || parsed < Date.parse(prev)) {
+      oldest.set(model, iso);
+    }
+  }
+  return [...oldest.entries()]
+    .sort((left, right) => left[0].localeCompare(right[0]))
+    .map(([model, modelRunAt]) => ({ model, modelRunAt }));
+}
+
+export function seenKey(model: string, modelRunAt: string): string {
+  return `${model}|${modelRunAt}`;
+}
+
+function unreadable(reason: string, missing: boolean): WatchdogAge {
+  return {
+    stale: true,
+    force: true,
+    missing,
+    ageMs: null,
+    modelRunAt: null,
+    oldest: null,
+    reason,
+    alarms: [],
+    seenUpdates: [],
+  };
+}
+
 /**
- * The watched clock is the oldest tile modelRunAt. The app rejects Pages when
- * any used tile's modelRunAt is older than 12 hours, so one reused tile counts.
- * Exactly four hours does not force a build. Exactly six hours does not open
- * the pages-stale issue. A missing manifest or an unreadable clock forces a
- * build and counts as stale.
+ * Fresh means every named collection is on the newest run DMI offers, and no
+ * model run is older than WATCHDOG_RUN_AGE_MS. Force only when DMI's newest
+ * run is newer than the manifest, or the clock cannot be read. A run older
+ * than that limit does not force a build when DMI has nothing newer.
+ * Exactly the publish lag and exactly the run age stay closed.
  */
 export function decideWatchdogAge(input: {
   nowMs: number;
   manifestPresent: boolean;
   modelRunAts: readonly ManifestClock[];
-  staleMs?: number;
-  forceMs?: number;
+  collections?: readonly CollectionRun[];
+  offers?: readonly DmiOffer[];
+  firstSeen?: Readonly<Record<string, string>>;
+  publishLagMs?: number;
+  runAgeMs?: number;
+  log?: (line: string) => void;
 }): WatchdogAge {
-  const staleMs = input.staleMs ?? WATCHDOG_ALARM_MS;
-  const forceMs = input.forceMs ?? WATCHDOG_FORCE_MS;
+  const publishLagMs = input.publishLagMs ?? WATCHDOG_PUBLISH_LAG_MS;
+  const runAgeMs = input.runAgeMs ?? WATCHDOG_RUN_AGE_MS;
+  const log = input.log ?? (() => undefined);
   if (!input.manifestPresent) {
-    return {
-      stale: true,
-      force: true,
-      missing: true,
-      ageMs: null,
-      modelRunAt: null,
-      oldest: null,
-      reason: 'manifest missing',
-    };
+    return unreadable('manifest missing', true);
   }
   const clocks: ModelClock[] = [];
   for (const item of input.modelRunAts) {
@@ -150,49 +234,183 @@ export function decideWatchdogAge(input: {
       kind: item.kind,
     });
   }
-  if (clocks.length === 0) {
-    return {
-      stale: true,
-      force: true,
-      missing: true,
-      ageMs: null,
-      modelRunAt: null,
-      oldest: null,
-      reason: 'modelRunAt missing',
-    };
+  const collections =
+    input.collections ??
+    collectionsFromClocks(input.modelRunAts);
+  if (clocks.length === 0 && collections.length === 0) {
+    return unreadable('modelRunAt missing', true);
   }
   const future = clocks.find((clock) => clock.ageMs < 0);
-  if (future) {
+  const futureCollection = collections.find((collection) => Date.parse(collection.modelRunAt) > input.nowMs);
+  if (future || futureCollection) {
+    const modelRunAt = future?.modelRunAt ?? new Date(Date.parse(futureCollection?.modelRunAt ?? '')).toISOString();
     return {
       stale: true,
       force: true,
       missing: false,
-      ageMs: future.ageMs,
-      modelRunAt: future.modelRunAt,
-      oldest: future,
-      reason: `modelRunAt is in the future modelRunAt=${future.modelRunAt}`,
+      ageMs: future?.ageMs ?? input.nowMs - Date.parse(modelRunAt),
+      modelRunAt,
+      oldest: future ?? null,
+      reason: `modelRunAt is in the future modelRunAt=${modelRunAt}`,
+      alarms: [],
+      seenUpdates: [],
     };
   }
-  const oldest = clocks.reduce((left, right) => (left.ageMs >= right.ageMs ? left : right));
-  const stale = oldest.ageMs > staleMs;
-  const force = stale || oldest.ageMs > forceMs;
-  let reason: string;
-  if (stale) {
-    reason = `modelRunAt older than 6 hours ageMs=${oldest.ageMs} modelRunAt=${oldest.modelRunAt}`;
-  } else if (force) {
-    reason = `modelRunAt older than 4 hours ageMs=${oldest.ageMs} modelRunAt=${oldest.modelRunAt}`;
-  } else {
-    reason = `modelRunAt within 4 hours ageMs=${oldest.ageMs} modelRunAt=${oldest.modelRunAt}`;
+  const oldest = clocks.reduce<ModelClock | null>(
+    (left, right) => (left === null || right.ageMs >= left.ageMs ? right : left),
+    null,
+  );
+  const byModel = new Map<string, string>();
+  for (const collection of collections) {
+    byModel.set(collection.model, collection.modelRunAt);
+  }
+  const offers = new Map<string, DmiOffer>();
+  for (const offer of input.offers ?? []) {
+    offers.set(offer.model, offer);
+  }
+  const alarms: WatchdogAlarm[] = [];
+  const reasons: string[] = [];
+  const seenUpdates: SeenUpdate[] = [];
+  let force = false;
+  let offending: ModelClock | null = null;
+  const aged: { label: string; modelRunAt: string; ageMs: number }[] = [];
+  for (const clock of clocks) {
+    aged.push({ label: 'manifest', modelRunAt: clock.modelRunAt, ageMs: clock.ageMs });
+  }
+  for (const [model, modelRunAt] of byModel) {
+    const parsed = Date.parse(modelRunAt);
+    if (Number.isNaN(parsed)) {
+      continue;
+    }
+    const ageMs = input.nowMs - parsed;
+    if (aged.some((row) => row.modelRunAt === new Date(parsed).toISOString() && row.ageMs === ageMs)) {
+      const match = aged.find((row) => row.modelRunAt === new Date(parsed).toISOString());
+      if (match) {
+        match.label = model;
+      }
+      continue;
+    }
+    aged.push({ label: model, modelRunAt: new Date(parsed).toISOString(), ageMs });
+  }
+  for (const run of aged) {
+    if (run.ageMs > runAgeMs) {
+      if (!alarms.includes('run-age')) {
+        alarms.push('run-age');
+      }
+      reasons.push(`alarm=b model=${run.label} ageMs=${run.ageMs} modelRunAt=${run.modelRunAt}`);
+      offending = offending ?? clockFor(clocks, run.modelRunAt) ?? oldest;
+    }
+  }
+
+  for (const [model, manifestRun] of byModel) {
+    const offer = offers.get(model);
+    if (!offer?.modelRunAt) {
+      if (offer && offer.modelRunAt === null) {
+        log(`dmi unavailable model=${model}`);
+      }
+      continue;
+    }
+    const dmiMs = Date.parse(offer.modelRunAt);
+    const manifestMs = Date.parse(manifestRun);
+    if (Number.isNaN(dmiMs) || Number.isNaN(manifestMs) || dmiMs <= manifestMs) {
+      continue;
+    }
+    force = true;
+    const publishedMs = resolvePublishedMs({
+      model,
+      modelRunAt: new Date(dmiMs).toISOString(),
+      publishedAt: offer.publishedAt,
+      nowMs: input.nowMs,
+      firstSeen: input.firstSeen ?? {},
+      seenUpdates,
+      log,
+    });
+    const lagMs = input.nowMs - publishedMs;
+    reasons.push(
+      `force model=${model} dmi=${new Date(dmiMs).toISOString()} manifest=${new Date(manifestMs).toISOString()} lagMs=${lagMs}`,
+    );
+    if (lagMs > publishLagMs) {
+      alarms.push('publish-lag');
+      reasons.push(`alarm=a model=${model} lagMs=${lagMs} publishedMs=${publishedMs}`);
+      offending = offending ?? clockFor(clocks, new Date(manifestMs).toISOString()) ?? oldest;
+    }
+  }
+
+  const stale = alarms.length > 0;
+  if (!stale && !force) {
+    const ageMs = oldest?.ageMs ?? null;
+    reasons.push(
+      `fresh ageMs=${ageMs ?? 'none'} modelRunAt=${oldest?.modelRunAt ?? 'none'}`,
+    );
   }
   return {
     stale,
     force,
     missing: false,
-    ageMs: oldest.ageMs,
-    modelRunAt: oldest.modelRunAt,
-    oldest,
-    reason,
+    ageMs: oldest?.ageMs ?? null,
+    modelRunAt: oldest?.modelRunAt ?? null,
+    oldest: offending ?? oldest,
+    reason: reasons.join('; '),
+    alarms,
+    seenUpdates,
   };
+}
+
+function clockFor(clocks: readonly ModelClock[], modelRunAt: string): ModelClock | null {
+  return clocks.find((clock) => clock.modelRunAt === modelRunAt) ?? null;
+}
+
+function collectionsFromClocks(clocks: readonly ManifestClock[]): CollectionRun[] {
+  const oldest = new Map<string, string>();
+  for (const clock of clocks) {
+    if (!clock.model) {
+      continue;
+    }
+    const parsed = Date.parse(clock.modelRunAt);
+    if (Number.isNaN(parsed)) {
+      continue;
+    }
+    const iso = new Date(parsed).toISOString();
+    const prev = oldest.get(clock.model);
+    if (!prev || parsed < Date.parse(prev)) {
+      oldest.set(clock.model, iso);
+    }
+  }
+  return [...oldest.entries()].map(([model, modelRunAt]) => ({ model, modelRunAt }));
+}
+
+function resolvePublishedMs(input: {
+  model: string;
+  modelRunAt: string;
+  publishedAt: string | null;
+  nowMs: number;
+  firstSeen: Readonly<Record<string, string>>;
+  seenUpdates: SeenUpdate[];
+  log: (line: string) => void;
+}): number {
+  const published = Date.parse(input.publishedAt ?? '');
+  if (input.publishedAt && !Number.isNaN(published) && published <= input.nowMs) {
+    return published;
+  }
+  const why = !input.publishedAt
+    ? 'missing'
+    : Number.isNaN(published)
+      ? 'invalid'
+      : 'future';
+  const key = seenKey(input.model, input.modelRunAt);
+  const remembered = Date.parse(input.firstSeen[key] ?? '');
+  const atMs = !Number.isNaN(remembered) && remembered <= input.nowMs ? remembered : input.nowMs;
+  if (Number.isNaN(remembered) || remembered !== atMs) {
+    input.seenUpdates.push({
+      model: input.model,
+      modelRunAt: input.modelRunAt,
+      at: new Date(atMs).toISOString(),
+    });
+  }
+  input.log(
+    `publish time missing model=${input.model} run=${input.modelRunAt} reason=${why} firstSeen=${new Date(atMs).toISOString()}`,
+  );
+  return atMs;
 }
 
 export function formatAge(ageMs: number | null): string {
@@ -215,7 +433,7 @@ export function staleIssueBody(input: {
 }): string {
   const tile = input.kind && input.tileId ? `${input.kind}/${input.tileId}` : 'manifest';
   return [
-    'Pages-data er ældre end 6 timer.',
+    'Pages-data er ikke friske.',
     '',
     `- Alder: ${formatAge(input.ageMs)}`,
     `- modelRunAt: ${input.modelRunAt ?? 'mangler'}`,
@@ -229,7 +447,7 @@ export function staleIssueBody(input: {
 }
 
 export function freshIssueComment(input: { ageMs: number | null; modelRunAt: string | null }): string {
-  return `Pages-data er igen under 6 timer. Alder: ${formatAge(input.ageMs)}. modelRunAt: ${input.modelRunAt ?? 'mangler'}.`;
+  return `Pages-data følger igen DMI's seneste kørsel, og ingen modelkørsel er over grænsen. Alder: ${formatAge(input.ageMs)}. modelRunAt: ${input.modelRunAt ?? 'mangler'}.`;
 }
 
 export type IssueOp =
@@ -258,7 +476,7 @@ export function planStaleIssueOps(input: {
     ...duplicates.map((number) => ({
       op: 'close' as const,
       number,
-      comment: 'Lukket som dublet. Ét åbent issue med titlen Pages-data ældre end 6 t er nok.',
+      comment: `Lukket som dublet. Ét åbent issue med titlen ${STALE_ISSUE_TITLE} er nok.`,
     })),
   ];
 }
@@ -292,10 +510,10 @@ function runStartMs(run: ListedRun): number | null {
  * from the latest forced workflow_dispatch, not from scheduled runs. A schedule
  * that skips the build still starts about every 90 minutes, so counting it would
  * keep the cooldown alive and the watchdog would never force a rebuild.
- * `stale` means a build is due: the oldest modelRunAt is older than
- * WATCHDOG_FORCE_MS, or the manifest is missing. It is not the 6 h alarm.
- * A clock inside four hours starts nothing. A failed build does not keep the cooldown.
- * A successful force still counts when DMI has not published a newer model run.
+ * `stale` means a build is due: DMI has a newer run than the manifest, or the
+ * manifest cannot be read. It is not the pages-stale alarm. A failed build does
+ * not keep the cooldown. A successful force still counts while DMI's newer run
+ * is unpublished on Pages.
  */
 export function chooseBuildRun(input: {
   stale: boolean;
@@ -376,6 +594,11 @@ async function applyOps(
   return created;
 }
 
+export type SeenStore = {
+  read(): Promise<Record<string, string>>;
+  write(seen: Record<string, string>): Promise<void>;
+};
+
 export async function runWatchdog(input: {
   scenario: 'live' | 'stale-test';
   nowMs: number;
@@ -383,15 +606,19 @@ export async function runWatchdog(input: {
   log?: (line: string) => void;
   clock?: () => number;
   readManifest?: () => Promise<unknown | null>;
+  /** One instances read per manifest collection, and at most one STAC read. */
+  readDmi?: (models: readonly string[], manifestRuns: readonly CollectionRun[]) => Promise<DmiOffer[]>;
+  seenStore?: SeenStore;
   dispatch?: () => Promise<DispatchResult>;
   github: Github;
 }): Promise<WatchdogResult> {
   const log = input.log ?? ((line: string) => console.log(line));
   const clock = input.clock ?? (() => input.nowMs);
   const github = input.github;
+  const seenStore = input.seenStore ?? memorySeen();
 
   if (input.scenario === 'stale-test') {
-    const modelRunAt = new Date(input.nowMs - WATCHDOG_ALARM_MS - 60 * 60 * 1000).toISOString();
+    const modelRunAt = new Date(input.nowMs - WATCHDOG_RUN_AGE_MS - 60 * 60 * 1000).toISOString();
     const age = decideWatchdogAge({
       nowMs: input.nowMs,
       manifestPresent: true,
@@ -439,13 +666,27 @@ export async function runWatchdog(input: {
     log(`manifest read failed: ${message}`);
   }
   const first = clocksFromManifest(firstBody);
+  const collections = collectionsFromManifest(firstBody);
+  const offers = await loadOffers(input.readDmi, collections, log);
+  let seen: Record<string, string> = {};
+  try {
+    seen = await seenStore.read();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log(`seen store read failed: ${message}`);
+  }
   const age = decideWatchdogAge({
     nowMs: clock(),
     manifestPresent: first.present,
     modelRunAts: first.clocks,
+    collections,
+    offers,
+    firstSeen: seen,
+    log,
   });
+  seen = await persistSeen(seenStore, seen, age.seenUpdates, log);
   log(age.reason);
-  if (!age.force) {
+  if (!age.force && !age.stale) {
     const open = await github.listOpenStale();
     await applyOps(
       github,
@@ -460,32 +701,41 @@ export async function runWatchdog(input: {
     return { action: 'fresh', issueNumber: null };
   }
 
-  log('watchdog attempt: dispatch build-deploy');
-  let attempt: DispatchResult;
-  try {
-    attempt = await dispatch();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    attempt = { runId: null, conclusion: null, error: message };
-  }
-  log(
-    `dispatch run=${attempt.runId ?? 'none'} conclusion=${attempt.conclusion ?? 'none'} error=${attempt.error ?? 'none'}`,
-  );
+  let attempt: DispatchResult | null = null;
+  let after = age;
+  if (age.force) {
+    log('watchdog attempt: dispatch build-deploy');
+    try {
+      attempt = await dispatch();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      attempt = { runId: null, conclusion: null, error: message };
+    }
+    log(
+      `dispatch run=${attempt.runId ?? 'none'} conclusion=${attempt.conclusion ?? 'none'} error=${attempt.error ?? 'none'}`,
+    );
 
-  let secondBody: unknown | null = null;
-  try {
-    secondBody = await readManifest();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    log(`manifest reread failed: ${message}`);
+    let secondBody: unknown | null = null;
+    try {
+      secondBody = await readManifest();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log(`manifest reread failed: ${message}`);
+    }
+    const second = clocksFromManifest(secondBody);
+    const secondCollections = collectionsFromManifest(secondBody);
+    after = decideWatchdogAge({
+      nowMs: clock(),
+      manifestPresent: second.present,
+      modelRunAts: second.clocks,
+      collections: secondCollections,
+      offers,
+      firstSeen: seen,
+      log,
+    });
+    seen = await persistSeen(seenStore, seen, after.seenUpdates, log);
+    log(`after attempt: ${after.reason}`);
   }
-  const second = clocksFromManifest(secondBody);
-  const after = decideWatchdogAge({
-    nowMs: clock(),
-    manifestPresent: second.present,
-    modelRunAts: second.clocks,
-  });
-  log(`after attempt: ${after.reason}`);
   const open = await github.listOpenStale();
   if (!after.stale) {
     await applyOps(
@@ -501,27 +751,31 @@ export async function runWatchdog(input: {
     if (age.stale) {
       return { action: 'recovered', issueNumber: null };
     }
-    // A 4 h force that still has no newer DMI run stays under the 6 h alarm.
+    if (!age.force || attempt === null) {
+      return { action: 'fresh', issueNumber: null };
+    }
     return {
       action: attempt.conclusion === 'cooldown' ? 'cooldown' : 'forced',
       issueNumber: null,
     };
   }
-  const errorText = after.missing
-    ? `manifest mangler efter watchdog-forsøget. ${attempt.error ?? ''}`.trim()
-    : [
-        `modelRunAt er stadig ældre end 6 t efter build-deploy run ${attempt.runId ?? 'ingen'} (${attempt.conclusion ?? 'ukendt'})`,
-        attempt.error ?? '',
-      ]
-        .filter((part) => part !== '')
-        .join('. ');
+  const errorText = attempt
+    ? after.missing
+      ? `manifest mangler efter watchdog-forsøget. ${attempt.error ?? ''}`.trim()
+      : [
+          `Pages-data er stadig ikke friske efter build-deploy run ${attempt.runId ?? 'ingen'} (${attempt.conclusion ?? 'ukendt'})`,
+          attempt.error ?? '',
+        ]
+          .filter((part) => part !== '')
+          .join('. ')
+    : after.reason;
   const where = tileOf(after);
   const body = staleIssueBody({
     ageMs: after.ageMs,
     modelRunAt: after.modelRunAt,
     tileId: where.tileId,
     kind: where.kind,
-    runId: attempt.runId ?? input.runId,
+    runId: attempt?.runId ?? input.runId,
     error: errorText,
     checkedAt: new Date(clock()).toISOString(),
   });
@@ -596,7 +850,7 @@ export function createGithub(input: {
         if (row.pull_request || typeof row.number !== 'number') {
           continue;
         }
-        if (row.title !== STALE_ISSUE_TITLE) {
+        if (typeof row.title !== 'string' || !STALE_TITLES.has(row.title)) {
           continue;
         }
         numbers.push(row.number);
@@ -610,7 +864,7 @@ export function createGithub(input: {
         body: JSON.stringify({
           name: STALE_LABEL,
           color: 'b60205',
-          description: 'Publiceret Pages-modelRunAt er ældre end 6 timer.',
+          description: `Pages-data er ikke på DMI's seneste kørsel i mere end ${WATCHDOG_PUBLISH_LAG_MS / 3_600_000} time, eller en modelkørsel er over ${WATCHDOG_RUN_AGE_MS / 3_600_000} timer.`,
         }),
       });
       if (status === 201 || status === 200 || status === 422) {
@@ -830,6 +1084,306 @@ export async function dispatchBuild(input: {
   };
 }
 
+function memorySeen(initial: Record<string, string> = {}): SeenStore {
+  let seen = { ...initial };
+  return {
+    async read() {
+      return { ...seen };
+    },
+    async write(next) {
+      seen = { ...next };
+    },
+  };
+}
+
+async function loadOffers(
+  readDmi: ((models: readonly string[], manifestRuns: readonly CollectionRun[]) => Promise<DmiOffer[]>) | undefined,
+  collections: readonly CollectionRun[],
+  log: (line: string) => void,
+): Promise<DmiOffer[]> {
+  if (!readDmi || collections.length === 0) {
+    return [];
+  }
+  try {
+    return await readDmi(
+      collections.map((collection) => collection.model),
+      collections,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log(`dmi read failed: ${message}`);
+    return [];
+  }
+}
+
+async function persistSeen(
+  store: SeenStore,
+  seen: Record<string, string>,
+  updates: readonly SeenUpdate[],
+  log: (line: string) => void,
+): Promise<Record<string, string>> {
+  if (updates.length === 0) {
+    return seen;
+  }
+  const next = { ...seen };
+  for (const update of updates) {
+    next[seenKey(update.model, update.modelRunAt)] = update.at;
+  }
+  try {
+    await store.write(next);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    log(`seen store write failed: ${message}`);
+  }
+  return next;
+}
+
+/** EDR instances. One call per collection. Ids in the future or older than 24 hours are ignored. */
+export function collectionInstancesUrl(model: string): string {
+  return `https://opendataapi.dmi.dk/v1/forecastedr/collections/${encodeURIComponent(model)}/instances`;
+}
+
+/**
+ * DMI STAC accepts only sortorder=datetime,DESC. limit=1 is the latest forecast
+ * step of the model run. properties.created on that item is when DMI stored it.
+ * Steps are written in order, so that timestamp is when the run finished publishing.
+ */
+export function stacItemsUrl(model: string, modelRunAt: string): string {
+  const run = modelRunAt.replace(/\.000Z$/, 'Z');
+  return `https://opendataapi.dmi.dk/v1/forecastdata/collections/${encodeURIComponent(model)}/items?modelRun=${run}&limit=1&sortorder=datetime,DESC`;
+}
+
+export function publishedAtFromStac(payload: unknown, nowMs: number): string | null {
+  if (!payload || typeof payload !== 'object' || !('features' in payload)) {
+    return null;
+  }
+  const features = (payload as { features?: unknown }).features;
+  if (!Array.isArray(features) || features.length === 0) {
+    return null;
+  }
+  const feature = features[0];
+  if (!feature || typeof feature !== 'object' || !('properties' in feature)) {
+    return null;
+  }
+  const properties = (feature as { properties?: unknown }).properties;
+  if (!properties || typeof properties !== 'object' || !('created' in properties)) {
+    return null;
+  }
+  const created = (properties as { created?: unknown }).created;
+  if (typeof created !== 'string') {
+    return null;
+  }
+  const parsed = Date.parse(created);
+  if (Number.isNaN(parsed) || parsed > nowMs) {
+    return null;
+  }
+  return new Date(parsed).toISOString();
+}
+
+/** The lagging collection with the oldest manifest run. At most one STAC call. */
+export function chooseStacModel(
+  manifestRuns: readonly CollectionRun[],
+  instances: ReadonlyMap<string, string | null>,
+): string | null {
+  let chosen: { model: string; manifestMs: number } | null = null;
+  for (const run of manifestRuns) {
+    const dmi = instances.get(run.model);
+    if (!dmi) {
+      continue;
+    }
+    const dmiMs = Date.parse(dmi);
+    const manifestMs = Date.parse(run.modelRunAt);
+    if (Number.isNaN(dmiMs) || Number.isNaN(manifestMs) || dmiMs <= manifestMs) {
+      continue;
+    }
+    if (!chosen || manifestMs < chosen.manifestMs || (manifestMs === chosen.manifestMs && run.model < chosen.model)) {
+      chosen = { model: run.model, manifestMs };
+    }
+  }
+  return chosen?.model ?? null;
+}
+
+/**
+ * One instances call per collection, then at most one STAC items call for the
+ * collection that is furthest behind. Other lagging collections leave publishedAt
+ * null so the caller can use the first time the run was seen.
+ */
+export async function readCollectionOffers(input: {
+  models: readonly string[];
+  manifestRuns: readonly CollectionRun[];
+  nowMs: number;
+  http: DmiHttp;
+  sleep: (ms: number) => Promise<void>;
+  log?: (line: string) => void;
+  pauseMs?: number;
+}): Promise<DmiOffer[]> {
+  const log = input.log ?? ((line: string) => console.log(line));
+  const models = [...new Set(input.models)].sort((left, right) => left.localeCompare(right));
+  const fetchOne = createSerialClient({
+    http: input.http,
+    sleep: input.sleep,
+    stats: { calls: 0, saw429: false },
+    pauseMs: input.pauseMs,
+    log,
+  });
+  const instances = new Map<string, string | null>();
+  for (const model of models) {
+    const url = collectionInstancesUrl(model);
+    const response = await fetchOne(url);
+    const modelRunAt =
+      response.status === 200 ? latestInstanceRun(response.json, input.nowMs) : null;
+    instances.set(model, modelRunAt);
+    log(`dmi instances model=${model} status=${response.status} modelRunAt=${modelRunAt ?? 'none'}`);
+  }
+  const stacModel = chooseStacModel(input.manifestRuns, instances);
+  const published = new Map<string, string | null>();
+  if (stacModel) {
+    const run = instances.get(stacModel);
+    if (run) {
+      const response = await fetchOne(stacItemsUrl(stacModel, run));
+      const created = response.status === 200 ? publishedAtFromStac(response.json, input.nowMs) : null;
+      published.set(stacModel, created);
+      log(`dmi stac model=${stacModel} status=${response.status} created=${created ?? 'none'}`);
+    }
+  }
+  for (const model of models) {
+    const dmi = instances.get(model);
+    const manifest = input.manifestRuns.find((run) => run.model === model)?.modelRunAt ?? null;
+    const behind =
+      dmi !== null &&
+      dmi !== undefined &&
+      manifest !== null &&
+      Date.parse(dmi) > Date.parse(manifest);
+    if (behind && model !== stacModel) {
+      log(`stac skipped model=${model} reason=one call used by ${stacModel}`);
+    }
+  }
+  return models.map((model) => ({
+    model,
+    modelRunAt: instances.get(model) ?? null,
+    publishedAt: published.get(model) ?? null,
+  }));
+}
+
+const SEEN_START = '<!-- watchdog-seen -->';
+const SEEN_END = '<!-- /watchdog-seen -->';
+
+export function formatSeenBody(seen: Readonly<Record<string, string>>): string {
+  return [
+    'Watchdog husker her, hvornår en DMI-kørsel først blev set, når STAC ikke har et gyldigt properties.created.',
+    'Dette er ikke en alarm.',
+    '',
+    SEEN_START,
+    JSON.stringify(seen),
+    SEEN_END,
+    '',
+  ].join('\n');
+}
+
+export function parseSeenBody(body: string): Record<string, string> {
+  const start = body.indexOf(SEEN_START);
+  const end = body.indexOf(SEEN_END);
+  if (start < 0 || end < start) {
+    return {};
+  }
+  const json = body.slice(start + SEEN_START.length, end).trim();
+  try {
+    const parsed = JSON.parse(json) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const seen: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) {
+        seen[key] = new Date(Date.parse(value)).toISOString();
+      }
+    }
+    return seen;
+  } catch {
+    return {};
+  }
+}
+
+function pruneSeen(seen: Readonly<Record<string, string>>, nowMs: number): Record<string, string> {
+  const keep: Record<string, string> = {};
+  const maxAge = 48 * 60 * 60 * 1000;
+  for (const [key, value] of Object.entries(seen)) {
+    const at = Date.parse(value);
+    if (!Number.isNaN(at) && nowMs - at <= maxAge) {
+      keep[key] = new Date(at).toISOString();
+    }
+  }
+  return keep;
+}
+
+export function createSeenStore(input: {
+  token: string;
+  repository: string;
+  fetchImpl?: FetchLike;
+  nowMs?: () => number;
+}): SeenStore {
+  const fetchImpl = input.fetchImpl ?? fetch;
+  const nowMs = input.nowMs ?? Date.now;
+  const base = `https://api.github.com/repos/${input.repository}`;
+  async function call(path: string, init?: RequestInit): Promise<{ status: number; body: unknown }> {
+    const response = await fetchImpl(`${base}${path}`, {
+      ...init,
+      headers: apiHeaders(input.token, init?.headers),
+    });
+    return { status: response.status, body: await apiJson(response) };
+  }
+  async function find(): Promise<{ number: number; body: string } | null> {
+    const query = `repo:${input.repository} is:issue "${SEEN_ISSUE_TITLE}" in:title`;
+    const { status, body } = await call(`/search/issues?q=${encodeURIComponent(query)}`);
+    if (status !== 200 || !body || typeof body !== 'object' || !('items' in body)) {
+      throw new Error(`search seen issue HTTP ${status}: ${clipBody(body)}`);
+    }
+    const items = (body as { items?: unknown }).items;
+    if (!Array.isArray(items)) {
+      return null;
+    }
+    for (const item of items) {
+      if (!item || typeof item !== 'object') {
+        continue;
+      }
+      const row = item as { number?: unknown; title?: unknown; body?: unknown };
+      if (row.title === SEEN_ISSUE_TITLE && typeof row.number === 'number') {
+        return { number: row.number, body: typeof row.body === 'string' ? row.body : '' };
+      }
+    }
+    return null;
+  }
+  return {
+    async read() {
+      const found = await find();
+      return found ? parseSeenBody(found.body) : {};
+    },
+    async write(seen) {
+      const body = formatSeenBody(pruneSeen(seen, nowMs()));
+      const found = await find();
+      if (!found) {
+        const { status, body: created } = await call('/issues', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: SEEN_ISSUE_TITLE, body }),
+        });
+        if (status !== 201 && status !== 200) {
+          throw new Error(`create seen issue HTTP ${status}: ${clipBody(created)}`);
+        }
+        return;
+      }
+      const { status, body: updated } = await call(`/issues/${found.number}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: SEEN_ISSUE_TITLE, body }),
+      });
+      if (status !== 200) {
+        throw new Error(`update seen issue HTTP ${status}: ${clipBody(updated)}`);
+      }
+    },
+  };
+}
+
 async function readLiveManifest(fetchImpl: FetchLike, nowMs: number, runId: string): Promise<unknown | null> {
   const url = publishedManifestUrl({ base: PAGES_MANIFEST_URL, nowMs, runId: `${runId}-${nowMs}` });
   const response = await fetchImpl(url, { signal: AbortSignal.timeout(15_000) });
@@ -850,6 +1404,8 @@ async function main(): Promise<void> {
     return;
   }
   const github = createGithub({ token, repository });
+  const seenStore = createSeenStore({ token, repository });
+  const liveOffers: { current: DmiOffer[] } = { current: [] };
   let reads = 0;
   const result = await runWatchdog({
     scenario,
@@ -857,6 +1413,19 @@ async function main(): Promise<void> {
     runId,
     clock: () => Date.now(),
     github,
+    seenStore,
+    readDmi: async (models, manifestRuns) => {
+      const offers = await readCollectionOffers({
+        models,
+        manifestRuns,
+        nowMs: Date.now(),
+        http: defaultHttp,
+        sleep: delay,
+        log: (line) => console.log(line),
+      });
+      liveOffers.current = offers;
+      return offers;
+    },
     readManifest: async () => {
       reads += 1;
       const load = () => readLiveManifest(fetch, Date.now(), `${runId}-${reads}`);
@@ -868,10 +1437,20 @@ async function main(): Promise<void> {
       let body = first;
       for (let attempt = 1; attempt < 6; attempt += 1) {
         const parsed = clocksFromManifest(body);
+        let firstSeen: Record<string, string> = {};
+        try {
+          firstSeen = await seenStore.read();
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          console.log(`seen store read failed: ${message}`);
+        }
         const age = decideWatchdogAge({
           nowMs: Date.now(),
           manifestPresent: parsed.present,
           modelRunAts: parsed.clocks,
+          collections: collectionsFromManifest(body),
+          offers: liveOffers.current,
+          firstSeen,
         });
         if (!age.stale) {
           return body;
@@ -885,8 +1464,8 @@ async function main(): Promise<void> {
       dispatchBuild({
         token,
         repository,
-        // runWatchdog only reaches this once the 4 h force threshold is crossed.
-        // The 1 h cooldown still applies inside dispatchBuild.
+        // Reached only when DMI has a newer run, or the manifest cannot be read.
+        // The 1 hour cooldown still applies inside dispatchBuild.
         stale: true,
         log: (line) => console.log(line),
       }),

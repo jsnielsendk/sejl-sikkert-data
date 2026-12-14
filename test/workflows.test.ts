@@ -39,9 +39,15 @@ describe('GitHub workflows', () => {
     const closeJobAt = text.indexOf('\n  close-issue:');
     expect(text.slice(0, jobsAt)).not.toContain('pages-data');
     expect(text.slice(buildJobAt, deployAt)).toContain("'pages-data'");
+    expect(text.slice(buildJobAt, deployAt)).toContain('queue: max');
     expect(text.slice(deployAt, closeJobAt)).toContain('group: pages-data');
+    expect(text.slice(deployAt, closeJobAt)).toContain('queue: max');
+    const actionlint = readFileSync(path.join(root, '.github', 'actionlint.yaml'), 'utf8');
+    expect(actionlint).toContain('build-deploy.yml');
+    expect(actionlint).toContain('unexpected key "queue"');
     expect(text.slice(closeJobAt)).not.toContain('pages-data');
     expect(text).toContain('cancel-in-progress: false');
+    expect(text).not.toContain('cancel-in-progress: true');
     expect(text).toContain('timeout-minutes: 30');
     expect(text).toContain('timeout-minutes: 10');
     expect(text).toContain('npm run build-data');
@@ -108,11 +114,15 @@ describe('GitHub workflows', () => {
     expect(text).toContain(
       "if: github.event_name == 'workflow_dispatch' && github.event.inputs.scenario == 'stale-test'",
     );
-    expect(text).toContain('older than 4 hours');
+    expect(text).toContain('when DMI has a newer run');
+    expect(text).not.toContain('older than 4 hours');
+    expect(script).toContain('Pages-data er ikke friske');
     expect(script).toContain('Pages-data ældre end 6 t');
     expect(script).toContain('pages-stale');
-    expect(script).toContain('WATCHDOG_FORCE_MS');
-    expect(script).toContain('WATCHDOG_ALARM_MS');
+    expect(script).toContain('WATCHDOG_PUBLISH_LAG_MS');
+    expect(script).toContain('WATCHDOG_RUN_AGE_MS');
+    expect(script).not.toContain('WATCHDOG_FORCE_MS');
+    expect(script).not.toContain('WATCHDOG_ALARM_MS');
     expect(script).toContain("inputs: { force: 'true' }");
     const liveAt = text.indexOf('\n  live:');
     const staleAt = text.indexOf('\n  stale-test:');
