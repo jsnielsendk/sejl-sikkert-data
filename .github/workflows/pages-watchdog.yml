@@ -1,12 +1,15 @@
 name: pages-watchdog
 
 # GitHub drops scheduled slots. A single minute each hour stayed silent for many
-# hours on 13 Dec (only 01:07Z and 15:53Z), so neither the 4 hour force nor the
-# 6 hour pages-stale issue ran. Minute 7 stays, with backups at :23, :37 and :53,
-# away from :00 and the build slots :17 and :47. Changing this cron list
-# re-registers the schedule. Extra runs only read the published manifest.
-# The 1 hour cooldown still caps forced builds, so DMI is not called more often.
-# Older than 4 hours forces build-deploy. The pages-stale issue opens only after 6 hours.
+# hours on 13 Dec (only 01:07Z and 15:53Z), so a dropped minute could skip both
+# the force and the pages-stale issue. Minute 7 stays, with backups at :23, :37
+# and :53, away from :00 and the build slots :17 and :47. Changing this cron
+# list re-registers the schedule. Each live run reads the manifest and asks DMI
+# once per collection, plus at most one STAC call. The 1 hour cooldown still
+# caps forced builds.
+# Force build-deploy only when DMI has a newer run than the manifest.
+# The pages-stale issue opens when that run has been published for more than
+# 1 hour, or a model run is older than 10 hours. Both limits are in src/config.ts.
 # Cloudflare Cron replaces this workflow when Jacob's Cloudflare account exists, by 15 January 2027.
 # Do not create that account or add secrets here. The token is GITHUB_TOKEN.
 
@@ -69,7 +72,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - name: Check modelRunAt and start a build when it is older than 4 hours
+      - name: Check published runs against DMI and start a build when DMI has a newer run
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}

@@ -28,13 +28,6 @@ export const FRESH_MS = 2 * 60 * 60 * 1000;
 
 export const STALE_WARN_MS = 6 * 60 * 60 * 1000;
 
-/**
- * Watchdog forces build-deploy when the oldest published modelRunAt is older
- * than this. The pages-stale issue still opens only after STALE_WARN_MS.
- * Exactly four hours does not force.
- */
-export const WATCHDOG_FORCE_MS = 4 * 60 * 60 * 1000;
-
 export type ManifestDecision = {
   skip: boolean;
   warn: boolean;

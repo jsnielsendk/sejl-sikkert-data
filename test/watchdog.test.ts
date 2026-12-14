@@ -1,22 +1,34 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-import { STALE_WARN_MS } from '../scripts/manifestFreshness';
+import { WATCHDOG_PUBLISH_LAG_MS, WATCHDOG_RUN_AGE_MS } from '../src/config';
 import {
   buildDispatchRequest,
   chooseBuildRun,
+  chooseStacModel,
   clocksFromManifest,
+  collectionsFromManifest,
+  createGithub,
+  createSeenStore,
   decideWatchdogAge,
   dispatchBuild,
   formatAge,
+  formatSeenBody,
+  parseSeenBody,
   planStaleIssueOps,
+  publishedAtFromStac,
+  readCollectionOffers,
   runWatchdog,
   selectWatchdogJob,
+  SEEN_ISSUE_TITLE,
   STALE_ISSUE_TITLE,
+  stacItemsUrl,
   staleIssueBody,
-  WATCHDOG_ALARM_MS,
   WATCHDOG_COOLDOWN_MS,
-  WATCHDOG_FORCE_MS,
   type DispatchResult,
+  type DmiOffer,
   type Github,
 } from '../scripts/watchdog';
 
@@ -70,34 +82,38 @@ function githubFake(open: number[] = []): { github: Github; issues: { number: nu
 }
 
 describe('watchdog age', () => {
-  it('treats a model run older than six hours as stale and six hours as fresh', () => {
-    const fresh = decideWatchdogAge({
+  it('keeps a model run on DMI\'s newest instance fresh at 9.5 hours and alarms after 10 hours', () => {
+    const same = decideWatchdogAge({
       nowMs: NOW,
       manifestPresent: true,
-      modelRunAts: [{ modelRunAt: at(STALE_WARN_MS), id: 'r0c2', kind: 'current' }],
+      modelRunAts: [{ modelRunAt: at(9.5 * HOUR), id: 'r0c2', kind: 'current', model: 'dkss_nsbs' }],
+      offers: [{ model: 'dkss_nsbs', modelRunAt: at(9.5 * HOUR), publishedAt: at(9.5 * HOUR) }],
     });
-    expect(fresh.stale).toBe(false);
-    expect(fresh.force).toBe(true);
-    expect(fresh.ageMs).toBe(STALE_WARN_MS);
+    expect(same.stale).toBe(false);
+    expect(same.force).toBe(false);
+    expect(same.ageMs).toBe(9.5 * HOUR);
+    expect(same.alarms).toEqual([]);
 
-    const inside = decideWatchdogAge({
+    const exact = decideWatchdogAge({
       nowMs: NOW,
       manifestPresent: true,
-      modelRunAts: [{ modelRunAt: at(5 * HOUR), id: 'r1c0', kind: 'wind' }],
+      modelRunAts: [{ modelRunAt: at(WATCHDOG_RUN_AGE_MS), id: 'r0c2', kind: 'current' }],
     });
-    expect(inside.stale).toBe(false);
-    expect(inside.force).toBe(true);
+    expect(exact.stale).toBe(false);
+    expect(exact.force).toBe(false);
+    expect(exact.ageMs).toBe(WATCHDOG_RUN_AGE_MS);
 
-    const stale = decideWatchdogAge({
+    const over = decideWatchdogAge({
       nowMs: NOW,
       manifestPresent: true,
-      modelRunAts: [{ modelRunAt: at(STALE_WARN_MS + 1), id: 'r0c2', kind: 'current' }],
+      modelRunAts: [{ modelRunAt: at(WATCHDOG_RUN_AGE_MS + MINUTE), id: 'r0c2', kind: 'current', model: 'harmonie_dini_sf' }],
+      offers: [{ model: 'harmonie_dini_sf', modelRunAt: at(WATCHDOG_RUN_AGE_MS + MINUTE), publishedAt: null }],
     });
-    expect(stale.stale).toBe(true);
-    expect(stale.force).toBe(true);
-    expect(stale.ageMs).toBe(STALE_WARN_MS + 1);
-    expect(stale.oldest?.id).toBe('r0c2');
-    expect(stale.reason).toContain('older than 6 hours');
+    expect(over.stale).toBe(true);
+    expect(over.force).toBe(false);
+    expect(over.alarms).toContain('run-age');
+    expect(over.oldest?.id).toBe('r0c2');
+    expect(over.reason).toContain('alarm=b');
   });
 
   it('uses the oldest tile, including a reused one, and flags a missing or future clock', () => {
@@ -109,7 +125,8 @@ describe('watchdog age', () => {
         { modelRunAt: at(8 * HOUR), id: 'r0c2', kind: 'current', reused: true },
       ],
     });
-    expect(mixed.stale).toBe(true);
+    expect(mixed.stale).toBe(false);
+    expect(mixed.force).toBe(false);
     expect(mixed.modelRunAt).toBe(at(8 * HOUR));
     expect(mixed.oldest?.kind).toBe('current');
 
@@ -153,9 +170,9 @@ describe('watchdog age', () => {
 });
 
 describe('watchdog force and alarm thresholds', () => {
-  it('does not force a build when the oldest modelRunAt is 3h59', async () => {
-    expect(WATCHDOG_FORCE_MS).toBe(4 * HOUR);
-    expect(WATCHDOG_ALARM_MS).toBe(6 * HOUR);
+  it('does not force a build when the oldest modelRunAt is 3h59 and DMI has nothing newer', async () => {
+    expect(WATCHDOG_PUBLISH_LAG_MS).toBe(HOUR);
+    expect(WATCHDOG_RUN_AGE_MS).toBe(10 * HOUR);
     const age = decideWatchdogAge({
       nowMs: NOW,
       manifestPresent: true,
@@ -187,14 +204,15 @@ describe('watchdog force and alarm thresholds', () => {
     expect(issues).toEqual([]);
   });
 
-  it('forces a build at 4h01 and does not open the pages-stale issue when DMI has no newer run', async () => {
+  it('does not force a build at 4h01 when DMI has no newer run', async () => {
     const ageMs = 4 * HOUR + 60 * 1000;
     const age = decideWatchdogAge({
       nowMs: NOW,
       manifestPresent: true,
-      modelRunAts: [{ modelRunAt: at(ageMs), id: 'r0c2', kind: 'current' }],
+      modelRunAts: [{ modelRunAt: at(ageMs), id: 'r0c2', kind: 'current', model: 'dkss_nsbs' }],
+      offers: [{ model: 'dkss_nsbs', modelRunAt: at(ageMs), publishedAt: at(ageMs) }],
     });
-    expect(age.force).toBe(true);
+    expect(age.force).toBe(false);
     expect(age.stale).toBe(false);
 
     const calls: string[] = [];
@@ -274,13 +292,13 @@ describe('watchdog force and alarm thresholds', () => {
           },
         }),
     });
-    expect(posted).toBe(JSON.stringify(buildDispatchRequest()));
-    expect(calls.some((call) => call.startsWith('POST'))).toBe(true);
-    expect(result).toEqual({ action: 'forced', issueNumber: null });
+    expect(posted).toBe('');
+    expect(calls.some((call) => call.startsWith('POST'))).toBe(false);
+    expect(result).toEqual({ action: 'fresh', issueNumber: null });
     expect(issues).toEqual([]);
   });
 
-  it('does not force at 4h01 while a successful watchdog-force is inside the 1 hour cooldown', async () => {
+  it('does not dispatch a newer DMI run while a successful watchdog-force is inside the 1 hour cooldown', async () => {
     const calls: string[] = [];
     const { github, issues } = githubFake();
     const result = await runWatchdog({
@@ -292,8 +310,11 @@ describe('watchdog force and alarm thresholds', () => {
       github,
       readManifest: async () => ({
         generatedAt: at(0),
-        tiles: [{ id: 'r0c2', kind: 'current', modelRunAt: at(4 * HOUR + 60 * 1000) }],
+        tiles: [{ id: 'r0c2', kind: 'current', model: 'dkss_nsbs', modelRunAt: at(6 * HOUR) }],
       }),
+      readDmi: async () => [
+        { model: 'dkss_nsbs', modelRunAt: at(2 * HOUR), publishedAt: at(59 * MINUTE) },
+      ],
       dispatch: () =>
         dispatchBuild({
           token: 'token',
@@ -338,14 +359,25 @@ describe('watchdog force and alarm thresholds', () => {
     expect(issues).toEqual([]);
   });
 
-  it('opens the pages-stale issue when modelRunAt is 6h01', async () => {
+  it('opens the pages-stale issue when a newer run was published 61 minutes ago', async () => {
+    const held = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: true,
+      modelRunAts: [{ modelRunAt: at(6 * HOUR + MINUTE), id: 'r0c2', kind: 'current', model: 'dkss_nsbs' }],
+      offers: [{ model: 'dkss_nsbs', modelRunAt: at(6 * HOUR + MINUTE), publishedAt: at(6 * HOUR + MINUTE) }],
+    });
+    expect(held.stale).toBe(false);
+    expect(held.force).toBe(false);
+
     const age = decideWatchdogAge({
       nowMs: NOW,
       manifestPresent: true,
-      modelRunAts: [{ modelRunAt: at(6 * HOUR + 60 * 1000), id: 'r0c2', kind: 'current' }],
+      modelRunAts: [{ modelRunAt: at(6 * HOUR), id: 'r0c2', kind: 'current', model: 'dkss_nsbs' }],
+      offers: [{ model: 'dkss_nsbs', modelRunAt: at(2 * HOUR), publishedAt: at(61 * MINUTE) }],
     });
     expect(age.stale).toBe(true);
     expect(age.force).toBe(true);
+    expect(age.alarms).toContain('publish-lag');
 
     const { github, issues } = githubFake();
     let dispatched = false;
@@ -358,8 +390,11 @@ describe('watchdog force and alarm thresholds', () => {
       github,
       readManifest: async () => ({
         generatedAt: at(0),
-        tiles: [{ id: 'r0c2', kind: 'current', modelRunAt: at(6 * HOUR + 60 * 1000) }],
+        tiles: [{ id: 'r0c2', kind: 'current', model: 'dkss_nsbs', modelRunAt: at(6 * HOUR) }],
       }),
+      readDmi: async () => [
+        { model: 'dkss_nsbs', modelRunAt: at(2 * HOUR), publishedAt: at(61 * MINUTE) },
+      ],
       dispatch: async () => {
         dispatched = true;
         return { runId: '61', conclusion: 'success', error: null };
@@ -370,7 +405,7 @@ describe('watchdog force and alarm thresholds', () => {
     expect(issues).toHaveLength(1);
     expect(issues[0]?.title).toBe(STALE_ISSUE_TITLE);
     expect(issues[0]?.state).toBe('open');
-    expect(issues[0]?.body).toContain('Pages-data er ældre end 6 timer.');
+    expect(issues[0]?.body).toContain('Pages-data er ikke friske.');
     expect(issues[0]?.body).toContain('Seneste run-id: 61');
   });
 
@@ -396,7 +431,7 @@ describe('watchdog force and alarm thresholds', () => {
     expect(result).toEqual({ action: 'fresh', issueNumber: null });
     expect(dispatched).toBe(false);
     expect(issues.find((issue) => issue.number === 3)?.state).toBe('closed');
-    expect(comments[0]).toContain('under 6 timer');
+    expect(comments[0]).toContain('følger igen DMI');
   });
 });
 
@@ -433,7 +468,7 @@ describe('published clock on 13 Dec', () => {
     };
   }
 
-  function watch(input: { nowMs: number; runs: Record<string, unknown>[] }) {
+  function watch(input: { nowMs: number; runs: Record<string, unknown>[]; offers?: DmiOffer[] }) {
     let posted = '';
     let lists = 0;
     const dispatch = () =>
@@ -479,6 +514,7 @@ describe('published clock on 13 Dec', () => {
           log: () => undefined,
           github,
           readManifest: async () => publishedManifest(),
+          readDmi: input.offers ? async () => input.offers ?? [] : undefined,
           dispatch,
         }),
     };
@@ -492,13 +528,19 @@ describe('published clock on 13 Dec', () => {
       nowMs: evening,
       manifestPresent: parsed.present,
       modelRunAts: parsed.clocks,
+      collections: collectionsFromManifest(publishedManifest()),
+      offers: [
+        { model: 'harmonie_dini_sf', modelRunAt, publishedAt: modelRunAt },
+        { model: 'dkss_nsbs', modelRunAt, publishedAt: modelRunAt },
+      ],
     });
     expect(age.modelRunAt).toBe(modelRunAt);
     expect(age.ageMs).toBe(evening - Date.parse(modelRunAt));
     expect(age.ageMs).not.toBe(bakedAgeMs);
-    expect(age.ageMs).toBeGreaterThan(WATCHDOG_ALARM_MS);
-    expect(age.force).toBe(true);
-    expect(age.stale).toBe(true);
+    expect(age.ageMs).toBe(9.5 * HOUR);
+    expect(age.ageMs).toBeLessThan(WATCHDOG_RUN_AGE_MS);
+    expect(age.force).toBe(false);
+    expect(age.stale).toBe(false);
   });
 
   it('stops cooling down the 15:53Z force by 21:30Z and still blocks a slot 16 minutes later', () => {
@@ -556,9 +598,14 @@ describe('published clock on 13 Dec', () => {
     ).toEqual({ action: 'cooldown', runId: 50 });
   });
 
-  it('forces again and opens the pages-stale issue when 12:00Z is still published at 21:30Z', async () => {
+  it('does not alarm or force when 12:00Z is still DMI\'s newest run at 21:30Z', async () => {
+    const sameRun = [
+      { model: 'harmonie_dini_sf', modelRunAt, publishedAt: modelRunAt },
+      { model: 'dkss_nsbs', modelRunAt, publishedAt: modelRunAt },
+    ];
     const probe = watch({
       nowMs: evening,
+      offers: sameRun,
       runs: [
         forceRun(49130502249, forceStarted),
         {
@@ -574,22 +621,28 @@ describe('published clock on 13 Dec', () => {
     });
     const { github, issues } = githubFake();
     const result = await probe.run(github);
-    expect(probe.posted()).toBe(JSON.stringify(buildDispatchRequest()));
-    expect(result).toEqual({ action: 'alarm', issueNumber: 1 });
-    expect(issues).toHaveLength(1);
-    expect(issues[0]?.state).toBe('open');
-    expect(issues[0]?.title).toBe(STALE_ISSUE_TITLE);
-    expect(issues[0]?.body).toContain('Pages-data er ældre end 6 timer.');
-    expect(issues[0]?.body).toContain(modelRunAt);
-    expect(issues[0]?.body).toContain('Seneste run-id: 99');
+    expect(probe.posted()).toBe('');
+    expect(result).toEqual({ action: 'fresh', issueNumber: null });
+    expect(issues).toEqual([]);
   });
 
-  it('opens the pages-stale issue during cooldown once modelRunAt is older than 6 hours', async () => {
+  it('opens the pages-stale issue during cooldown once a newer run has been published for 61 minutes', async () => {
     const now = Date.parse('2026-12-13T18:20:00.000Z');
     const started = '2026-12-13T17:50:00Z';
-    expect(now - Date.parse(modelRunAt)).toBeGreaterThan(WATCHDOG_ALARM_MS);
+    expect(now - Date.parse(modelRunAt)).toBeLessThan(WATCHDOG_RUN_AGE_MS);
     expect(now - Date.parse(started)).toBeLessThan(WATCHDOG_COOLDOWN_MS);
-    const probe = watch({ nowMs: now, runs: [forceRun(15, started)] });
+    const probe = watch({
+      nowMs: now,
+      runs: [forceRun(15, started)],
+      offers: [
+        {
+          model: 'harmonie_dini_sf',
+          modelRunAt: '2026-12-13T15:00:00.000Z',
+          publishedAt: new Date(now - 61 * MINUTE).toISOString(),
+        },
+        { model: 'dkss_nsbs', modelRunAt, publishedAt: modelRunAt },
+      ],
+    });
     const { github, issues } = githubFake();
     const result = await probe.run(github);
     expect(probe.posted()).toBe('');
@@ -599,7 +652,7 @@ describe('published clock on 13 Dec', () => {
     expect(issues[0]?.body).toContain('under 1 time');
   });
 
-  it('forces at 4.2 hours and does not open the pages-stale issue', async () => {
+  it('does not force at 4.2 hours when DMI has nothing newer and does not open the pages-stale issue', async () => {
     const now = Date.parse('2026-12-13T16:13:04.599Z');
     const age = decideWatchdogAge({
       nowMs: now,
@@ -607,16 +660,21 @@ describe('published clock on 13 Dec', () => {
       modelRunAts: [{ modelRunAt, id: 'r0c2', kind: 'current' }],
     });
     expect(age.ageMs).toBe(now - Date.parse(modelRunAt));
-    expect(age.force).toBe(true);
+    expect(age.ageMs).toBeLessThan(WATCHDOG_RUN_AGE_MS);
+    expect(age.force).toBe(false);
     expect(age.stale).toBe(false);
     const probe = watch({
       nowMs: now,
+      offers: [
+        { model: 'harmonie_dini_sf', modelRunAt, publishedAt: modelRunAt },
+        { model: 'dkss_nsbs', modelRunAt, publishedAt: modelRunAt },
+      ],
       runs: [forceRun(8, '2026-12-13T12:00:00Z')],
     });
     const { github, issues } = githubFake();
     const result = await probe.run(github);
-    expect(probe.posted()).toBe(JSON.stringify(buildDispatchRequest()));
-    expect(result).toEqual({ action: 'forced', issueNumber: null });
+    expect(probe.posted()).toBe('');
+    expect(result).toEqual({ action: 'fresh', issueNumber: null });
     expect(issues).toEqual([]);
   });
 });
@@ -685,8 +743,6 @@ function listingDispatch(runs: Record<string, unknown>[]): {
 }
 
 async function expectUntrustedClock(body: unknown): Promise<void> {
-  expect(WATCHDOG_FORCE_MS).toBe(4 * HOUR);
-  expect(WATCHDOG_ALARM_MS).toBe(6 * HOUR);
   expect(WATCHDOG_COOLDOWN_MS).toBe(HOUR);
   expect(59 * MINUTE).toBeLessThan(WATCHDOG_COOLDOWN_MS);
   expect(61 * MINUTE).toBeGreaterThan(WATCHDOG_COOLDOWN_MS);
@@ -697,8 +753,6 @@ async function expectUntrustedClock(body: unknown): Promise<void> {
     nowMs: NOW,
     manifestPresent: parsed.present,
     modelRunAts: parsed.clocks,
-    forceMs: WATCHDOG_FORCE_MS,
-    staleMs: WATCHDOG_ALARM_MS,
   });
   expect(age.force).toBe(true);
   expect(age.stale).toBe(true);
@@ -801,8 +855,6 @@ describe('untrusted published modelRunAt', () => {
       nowMs: NOW,
       manifestPresent: parsed.present,
       modelRunAts: parsed.clocks,
-      forceMs: WATCHDOG_FORCE_MS,
-      staleMs: WATCHDOG_ALARM_MS,
     });
     expect(age.missing).toBe(true);
     expect(age.ageMs).toBeNull();
@@ -824,8 +876,6 @@ describe('untrusted published modelRunAt', () => {
       nowMs: NOW,
       manifestPresent: parsed.present,
       modelRunAts: parsed.clocks,
-      forceMs: WATCHDOG_FORCE_MS,
-      staleMs: WATCHDOG_ALARM_MS,
     });
     expect(Number.isNaN(Date.parse('not-a-time'))).toBe(true);
     expect(age.missing).toBe(true);
@@ -847,12 +897,10 @@ describe('untrusted published modelRunAt', () => {
       nowMs: NOW,
       manifestPresent: parsed.present,
       modelRunAts: parsed.clocks,
-      forceMs: WATCHDOG_FORCE_MS,
-      staleMs: WATCHDOG_ALARM_MS,
     });
     expect(age.missing).toBe(false);
     expect(age.ageMs).toBe(-MINUTE);
-    expect(age.ageMs).toBeLessThan(WATCHDOG_FORCE_MS);
+    expect(age.ageMs).toBeLessThan(0);
     expect(age.force).toBe(true);
     expect(age.stale).toBe(true);
     await expectUntrustedClock(body);
@@ -871,7 +919,7 @@ describe('watchdog actions', () => {
       {
         op: 'close',
         number: 8,
-        comment: 'Lukket som dublet. Ét åbent issue med titlen Pages-data ældre end 6 t er nok.',
+        comment: `Lukket som dublet. Ét åbent issue med titlen ${STALE_ISSUE_TITLE} er nok.`,
       },
     ]);
     expect(
@@ -1056,15 +1104,19 @@ describe('watchdog actions', () => {
     expect(issues.find((issue) => issue.number === 12)?.state).toBe('closed');
   });
 
-  it('dispatches when modelRunAt is stale and opens an issue only if it stays stale', async () => {
+  it('dispatches when DMI has a newer run and opens an issue only if Pages stays behind', async () => {
+    const newer = at(2 * HOUR);
     const old = {
       generatedAt: at(8 * HOUR),
-      tiles: [{ id: 'r0c2', kind: 'current', modelRunAt: at(8 * HOUR), reused: true }],
+      tiles: [{ id: 'r0c2', kind: 'current', model: 'dkss_nsbs', modelRunAt: at(8 * HOUR), reused: true }],
     };
     const fresh = {
       generatedAt: at(0),
-      tiles: [{ id: 'r0c2', kind: 'current', modelRunAt: at(HOUR) }],
+      tiles: [{ id: 'r0c2', kind: 'current', model: 'dkss_nsbs', modelRunAt: newer }],
     };
+    const offers: DmiOffer[] = [
+      { model: 'dkss_nsbs', modelRunAt: newer, publishedAt: at(61 * MINUTE) },
+    ];
     const recovered = githubFake();
     let reads = 0;
     const recoveredResult = await runWatchdog({
@@ -1078,6 +1130,7 @@ describe('watchdog actions', () => {
         reads += 1;
         return reads === 1 ? old : fresh;
       },
+      readDmi: async () => offers,
       dispatch: async () => ({ runId: '77', conclusion: 'success', error: null }),
     });
     expect(recoveredResult.action).toBe('recovered');
@@ -1092,6 +1145,7 @@ describe('watchdog actions', () => {
       log: () => undefined,
       github: alarm.github,
       readManifest: async () => old,
+      readDmi: async () => offers,
       dispatch: async () => ({
         runId: '88',
         conclusion: 'failure',
@@ -1118,8 +1172,11 @@ describe('watchdog actions', () => {
       github,
       readManifest: async () => ({
         generatedAt: at(8 * HOUR),
-        tiles: [{ id: 'r0c2', kind: 'current', modelRunAt: at(8 * HOUR) }],
+        tiles: [{ id: 'r0c2', kind: 'current', model: 'dkss_nsbs', modelRunAt: at(8 * HOUR) }],
       }),
+      readDmi: async () => [
+        { model: 'dkss_nsbs', modelRunAt: at(2 * HOUR), publishedAt: at(61 * MINUTE) },
+      ],
       dispatch: async () => ({
         runId: '15',
         conclusion: 'cooldown',
@@ -1342,5 +1399,399 @@ describe('watchdog actions', () => {
     });
     expect(result).toEqual({ runId: '42', conclusion: 'success', error: null });
     expect(calls.some((call) => call.startsWith('POST'))).toBe(false);
+  });
+});
+
+function instanceId(iso: string): string {
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(iso);
+  if (!match) {
+    throw new Error(iso);
+  }
+  return `${match[1]}T${match[2]}${match[3]}${match[4]}Z`;
+}
+
+describe('DMI run freshness (D1-AC-98)', () => {
+  const models = ['harmonie_dini_sf', 'dkss_nsbs', 'dkss_idw'] as const;
+
+  it('does not alarm when every manifest collection is on the newest run at 9.5 hours', async () => {
+    const run = at(9.5 * HOUR);
+    const manifest = {
+      generatedAt: at(0),
+      tiles: [{ id: 'r0c0', kind: 'wind', model: 'harmonie_dini_sf', modelRunAt: run }],
+      modelRuns: models.map((model) => ({ model, modelRunAt: run })),
+    };
+    const offers: DmiOffer[] = models.map((model) => ({ model, modelRunAt: run, publishedAt: run }));
+    const age = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: true,
+      modelRunAts: clocksFromManifest(manifest).clocks,
+      collections: collectionsFromManifest(manifest),
+      offers,
+    });
+    expect(collectionsFromManifest(manifest).map((item) => item.model)).toEqual([...models].sort());
+    expect(age.stale).toBe(false);
+    expect(age.force).toBe(false);
+    expect(age.ageMs).toBe(9.5 * HOUR);
+
+    let dmiReads = 0;
+    let dispatched = false;
+    const { github, issues } = githubFake();
+    const result = await runWatchdog({
+      scenario: 'live',
+      nowMs: NOW,
+      runId: 'watch-95',
+      clock: () => NOW,
+      log: () => undefined,
+      github,
+      readManifest: async () => manifest,
+      readDmi: async (asked) => {
+        dmiReads += 1;
+        expect([...asked].sort()).toEqual([...models].sort());
+        return offers;
+      },
+      dispatch: async () => {
+        dispatched = true;
+        return { runId: '1', conclusion: 'success', error: null };
+      },
+    });
+    expect(dmiReads).toBe(1);
+    expect(dispatched).toBe(false);
+    expect(result).toEqual({ action: 'fresh', issueNumber: null });
+    expect(issues).toEqual([]);
+  });
+
+  it('forces and does not alarm when the newer run was published 59 minutes ago', async () => {
+    const age = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: true,
+      modelRunAts: [{ modelRunAt: at(6 * HOUR), model: 'dkss_nsbs', id: 'r0c2', kind: 'current' }],
+      offers: [{ model: 'dkss_nsbs', modelRunAt: at(HOUR), publishedAt: at(59 * MINUTE) }],
+    });
+    expect(age.force).toBe(true);
+    expect(age.stale).toBe(false);
+    expect(age.alarms).toEqual([]);
+
+    let dispatched = false;
+    const { github, issues } = githubFake();
+    const result = await runWatchdog({
+      scenario: 'live',
+      nowMs: NOW,
+      runId: 'watch-59',
+      clock: () => NOW,
+      log: () => undefined,
+      github,
+      readManifest: async () => ({
+        generatedAt: at(0),
+        tiles: [{ id: 'r0c2', kind: 'current', model: 'dkss_nsbs', modelRunAt: at(6 * HOUR) }],
+      }),
+      readDmi: async () => [{ model: 'dkss_nsbs', modelRunAt: at(HOUR), publishedAt: at(59 * MINUTE) }],
+      dispatch: async () => {
+        dispatched = true;
+        return { runId: '59', conclusion: 'success', error: null };
+      },
+    });
+    expect(dispatched).toBe(true);
+    expect(result).toEqual({ action: 'forced', issueNumber: null });
+    expect(issues).toEqual([]);
+  });
+
+  it('alarms when a model run is 10 hours 1 minute old and DMI has nothing newer', async () => {
+    const run = at(WATCHDOG_RUN_AGE_MS + MINUTE);
+    const age = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: true,
+      modelRunAts: [{ modelRunAt: run, model: 'harmonie_dini_sf', id: 'r0c0', kind: 'wind' }],
+      offers: [{ model: 'harmonie_dini_sf', modelRunAt: run, publishedAt: run }],
+    });
+    expect(age.stale).toBe(true);
+    expect(age.force).toBe(false);
+    expect(age.alarms).toEqual(['run-age']);
+
+    let dispatched = false;
+    const { github, issues } = githubFake();
+    const result = await runWatchdog({
+      scenario: 'live',
+      nowMs: NOW,
+      runId: 'watch-10h',
+      clock: () => NOW,
+      log: () => undefined,
+      github,
+      readManifest: async () => ({
+        generatedAt: at(0),
+        tiles: [{ id: 'r0c0', kind: 'wind', model: 'harmonie_dini_sf', modelRunAt: run }],
+      }),
+      readDmi: async () => [{ model: 'harmonie_dini_sf', modelRunAt: run, publishedAt: run }],
+      dispatch: async () => {
+        dispatched = true;
+        return { runId: '10', conclusion: 'success', error: null };
+      },
+    });
+    expect(dispatched).toBe(false);
+    expect(result).toEqual({ action: 'alarm', issueNumber: 1 });
+    expect(issues[0]?.state).toBe('open');
+    expect(issues[0]?.body).toContain('alarm=b');
+    expect(issues[0]?.body).toContain('Seneste run-id: watch-10h');
+  });
+
+  it('reads the 1 hour and 10 hour limits from config', () => {
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const source = readFileSync(path.join(root, 'scripts', 'watchdog.ts'), 'utf8');
+    const config = readFileSync(path.join(root, 'src', 'config.ts'), 'utf8');
+    expect(config).toContain('export const WATCHDOG_PUBLISH_LAG_MS = 60 * 60 * 1000');
+    expect(config).toContain('export const WATCHDOG_RUN_AGE_MS = 10 * 60 * 60 * 1000');
+    expect(source).toContain('WATCHDOG_PUBLISH_LAG_MS');
+    expect(source).toContain('WATCHDOG_RUN_AGE_MS');
+    expect(source).not.toContain('10 * 60 * 60 * 1000');
+    expect(source).not.toContain('6 * 60 * 60 * 1000');
+    expect(WATCHDOG_PUBLISH_LAG_MS).toBe(HOUR);
+    expect(WATCHDOG_RUN_AGE_MS).toBe(10 * HOUR);
+
+    const behind = {
+      nowMs: NOW,
+      manifestPresent: true,
+      modelRunAts: [{ modelRunAt: at(6 * HOUR), model: 'dkss_nsbs', id: 'r0c2', kind: 'current' as const }],
+      offers: [{ model: 'dkss_nsbs', modelRunAt: at(HOUR), publishedAt: at(59 * MINUTE) }],
+    };
+    expect(decideWatchdogAge(behind).stale).toBe(false);
+    expect(decideWatchdogAge({ ...behind, publishLagMs: WATCHDOG_PUBLISH_LAG_MS }).stale).toBe(false);
+    expect(decideWatchdogAge({ ...behind, publishLagMs: 30 * MINUTE }).stale).toBe(true);
+
+    const current = {
+      nowMs: NOW,
+      manifestPresent: true,
+      modelRunAts: [{ modelRunAt: at(9.5 * HOUR), model: 'harmonie_dini_sf' }],
+      offers: [{ model: 'harmonie_dini_sf', modelRunAt: at(9.5 * HOUR), publishedAt: at(9.5 * HOUR) }],
+    };
+    expect(decideWatchdogAge(current).stale).toBe(false);
+    expect(decideWatchdogAge({ ...current, runAgeMs: WATCHDOG_RUN_AGE_MS }).stale).toBe(false);
+    expect(decideWatchdogAge({ ...current, runAgeMs: 9 * HOUR }).stale).toBe(true);
+  });
+
+  it('uses the first time a run was seen when the publication time is missing or invalid', () => {
+    const lines: string[] = [];
+    const log = (line: string) => lines.push(line);
+    const dmiRun = at(HOUR);
+    const cases = [null, 'not-a-time', new Date(NOW + HOUR).toISOString()];
+    for (const publishedAt of cases) {
+      lines.length = 0;
+      const age = decideWatchdogAge({
+        nowMs: NOW,
+        manifestPresent: true,
+        modelRunAts: [{ modelRunAt: at(6 * HOUR), model: 'dkss_idw', id: 'r1c1', kind: 'current' }],
+        offers: [{ model: 'dkss_idw', modelRunAt: dmiRun, publishedAt }],
+        firstSeen: {},
+        log,
+      });
+      expect(age.force).toBe(true);
+      expect(age.stale).toBe(false);
+      expect(age.seenUpdates).toEqual([{ model: 'dkss_idw', modelRunAt: dmiRun, at: new Date(NOW).toISOString() }]);
+      expect(lines.some((line) => line.startsWith('publish time missing'))).toBe(true);
+    }
+
+    const remembered = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: true,
+      modelRunAts: [{ modelRunAt: at(6 * HOUR), model: 'dkss_idw' }],
+      offers: [{ model: 'dkss_idw', modelRunAt: dmiRun, publishedAt: null }],
+      firstSeen: { [`dkss_idw|${dmiRun}`]: at(61 * MINUTE) },
+      log,
+    });
+    expect(remembered.stale).toBe(true);
+    expect(remembered.force).toBe(true);
+    expect(remembered.alarms).toContain('publish-lag');
+    expect(remembered.seenUpdates).toEqual([]);
+
+    const exact = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: true,
+      modelRunAts: [{ modelRunAt: at(6 * HOUR), model: 'dkss_idw' }],
+      offers: [{ model: 'dkss_idw', modelRunAt: dmiRun, publishedAt: '' }],
+      firstSeen: { [`dkss_idw|${dmiRun}`]: at(WATCHDOG_PUBLISH_LAG_MS) },
+    });
+    expect(exact.force).toBe(true);
+    expect(exact.stale).toBe(false);
+  });
+
+  it('asks DMI once per collection and at most once for STAC', async () => {
+    const calls: string[] = [];
+    const offers = await readCollectionOffers({
+      models: [...models],
+      manifestRuns: [
+        { model: 'harmonie_dini_sf', modelRunAt: at(6 * HOUR) },
+        { model: 'dkss_nsbs', modelRunAt: at(3 * HOUR) },
+        { model: 'dkss_idw', modelRunAt: at(3 * HOUR) },
+      ],
+      nowMs: NOW,
+      pauseMs: 0,
+      sleep: async () => undefined,
+      log: () => undefined,
+      http: async (url) => {
+        calls.push(url);
+        if (url.includes('/instances')) {
+          const iso = url.includes('harmonie') ? at(HOUR) : at(3 * HOUR);
+          return {
+            status: 200,
+            body: new TextEncoder().encode(JSON.stringify({ instances: [{ id: instanceId(iso) }] })),
+            headers: { get: () => null },
+          };
+        }
+        return {
+          status: 200,
+          body: new TextEncoder().encode(
+            JSON.stringify({ features: [{ properties: { created: at(59 * MINUTE) } }] }),
+          ),
+          headers: { get: () => null },
+        };
+      },
+    });
+    expect(calls.filter((url) => url.includes('/instances'))).toHaveLength(3);
+    expect(calls.filter((url) => url.includes('/forecastdata/'))).toHaveLength(1);
+    const stac = calls.find((url) => url.includes('/forecastdata/')) ?? '';
+    expect(stac).toBe(stacItemsUrl('harmonie_dini_sf', at(HOUR)));
+    expect(stac).toContain('limit=1');
+    expect(stac).toContain('sortorder=datetime,DESC');
+    expect(offers.find((offer) => offer.model === 'harmonie_dini_sf')?.publishedAt).toBe(at(59 * MINUTE));
+    expect(offers.find((offer) => offer.model === 'dkss_idw')?.publishedAt).toBeNull();
+    expect(chooseStacModel(
+      [
+        { model: 'dkss_nsbs', modelRunAt: at(4 * HOUR) },
+        { model: 'harmonie_dini_sf', modelRunAt: at(8 * HOUR) },
+      ],
+      new Map([
+        ['dkss_nsbs', at(HOUR)],
+        ['harmonie_dini_sf', at(HOUR)],
+      ]),
+    )).toBe('harmonie_dini_sf');
+
+    const currentCalls: string[] = [];
+    await readCollectionOffers({
+      models: ['dkss_nsbs'],
+      manifestRuns: [{ model: 'dkss_nsbs', modelRunAt: at(3 * HOUR) }],
+      nowMs: NOW,
+      pauseMs: 0,
+      sleep: async () => undefined,
+      log: () => undefined,
+      http: async (url) => {
+        currentCalls.push(url);
+        return {
+          status: 200,
+          body: new TextEncoder().encode(JSON.stringify({ instances: [{ id: instanceId(at(3 * HOUR)) }] })),
+          headers: { get: () => null },
+        };
+      },
+    });
+    expect(currentCalls.every((url) => url.includes('/instances'))).toBe(true);
+
+    expect(publishedAtFromStac({ features: [] }, NOW)).toBeNull();
+    expect(publishedAtFromStac({ features: [{ properties: { created: 'not-a-time' } }] }, NOW)).toBeNull();
+    expect(publishedAtFromStac({ features: [{ properties: { created: new Date(NOW + MINUTE).toISOString() } }] }, NOW)).toBeNull();
+  });
+
+  it('logs one alarm from a forced delay and one 429 retry', async () => {
+    const lines: string[] = [];
+    const write = (line: string) => {
+      lines.push(line);
+      process.stdout.write(`WATCHDOG_EVIDENCE ${line}\n`);
+    };
+    const age = decideWatchdogAge({
+      nowMs: NOW,
+      manifestPresent: true,
+      modelRunAts: [{ modelRunAt: at(6 * HOUR), model: 'harmonie_dini_sf', id: 'r0c0', kind: 'wind' }],
+      offers: [{ model: 'harmonie_dini_sf', modelRunAt: at(HOUR), publishedAt: at(61 * MINUTE) }],
+      log: write,
+    });
+    write(`alarm ${age.reason}`);
+    expect(age.stale).toBe(true);
+    expect(age.alarms).toContain('publish-lag');
+    expect(lines.some((line) => line.includes('alarm=a'))).toBe(true);
+
+    const waited: number[] = [];
+    let instanceAttempts = 0;
+    await readCollectionOffers({
+      models: ['harmonie_dini_sf'],
+      manifestRuns: [{ model: 'harmonie_dini_sf', modelRunAt: at(6 * HOUR) }],
+      nowMs: NOW,
+      pauseMs: 0,
+      sleep: async (ms) => {
+        waited.push(ms);
+      },
+      log: write,
+      http: async (url) => {
+        if (url.includes('/instances')) {
+          instanceAttempts += 1;
+          if (instanceAttempts === 1) {
+            return {
+              status: 429,
+              body: new Uint8Array(),
+              headers: { get: (name) => (name.toLowerCase() === 'retry-after' ? '30' : null) },
+            };
+          }
+          return {
+            status: 200,
+            body: new TextEncoder().encode(JSON.stringify({ instances: [{ id: instanceId(at(HOUR)) }] })),
+            headers: { get: () => null },
+          };
+        }
+        return {
+          status: 200,
+          body: new TextEncoder().encode(
+            JSON.stringify({ features: [{ properties: { created: at(61 * MINUTE) } }] }),
+          ),
+          headers: { get: () => null },
+        };
+      },
+    });
+    expect(waited).toContain(30_000);
+    expect(lines.some((line) => line.includes('status=429') && line.includes('retryInMs=30000'))).toBe(true);
+  });
+
+  it('keeps the previous 6 hour issue title closeable and stores a missing publish time', async () => {
+    const github = createGithub({
+      token: 'token',
+      repository: 'jsnielsendk/sejl-sikkert-data',
+      fetchImpl: async () =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify([
+              { number: 4, title: 'Pages-data ældre end 6 t' },
+              { number: 5, title: STALE_ISSUE_TITLE },
+              { number: 6, title: SEEN_ISSUE_TITLE },
+            ]),
+            { status: 200 },
+          ),
+        ),
+    });
+    expect(await github.listOpenStale()).toEqual([4, 5]);
+
+    const seen = { 'dkss_idw|2026-12-12T11:00:00.000Z': at(30 * MINUTE) };
+    expect(parseSeenBody(formatSeenBody(seen))).toEqual(seen);
+    expect(parseSeenBody('ingen json')).toEqual({});
+
+    let posted = '';
+    const store = createSeenStore({
+      token: 'token',
+      repository: 'jsnielsendk/sejl-sikkert-data',
+      nowMs: () => NOW,
+      fetchImpl: async (url, init) => {
+        const href = String(url);
+        if ((init?.method ?? 'GET') === 'POST') {
+          posted = String(init?.body ?? '');
+          return Promise.resolve(new Response(JSON.stringify({ number: 9 }), { status: 201 }));
+        }
+        if (href.includes('/search/issues')) {
+          return Promise.resolve(new Response(JSON.stringify({ items: [] }), { status: 200 }));
+        }
+        return Promise.resolve(new Response('no', { status: 500 }));
+      },
+    });
+    await store.write({
+      ...seen,
+      'old|run': at(49 * HOUR),
+    });
+    const created = JSON.parse(posted) as { title: string; body: string; labels?: string[] };
+    expect(created.title).toBe(SEEN_ISSUE_TITLE);
+    expect(created.labels).toBeUndefined();
+    expect(posted).not.toContain('pages-stale');
+    expect(parseSeenBody(created.body)).toEqual(seen);
   });
 });

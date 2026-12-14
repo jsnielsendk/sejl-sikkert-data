@@ -56,6 +56,19 @@ export const DATA_LICENSE = 'CC BY 4.0';
 export const DATA_LICENSE_URL = 'https://creativecommons.org/licenses/by/4.0/';
 
 /**
+ * Pages-stale alarm (a). A collection that is still not on DMI's newest run
+ * becomes an alarm only after the run has been published for longer than this.
+ * Exactly this duration stays closed.
+ */
+export const WATCHDOG_PUBLISH_LAG_MS = 60 * 60 * 1000;
+
+/**
+ * Pages-stale alarm (b). A collection model run older than this is an alarm
+ * even when it is the newest run DMI offers. Exactly this duration stays closed.
+ */
+export const WATCHDOG_RUN_AGE_MS = 10 * 60 * 60 * 1000;
+
+/**
  * Pause between DMI calls, including each tile cube. Retries use a separate backoff.
  * Raise `DMI_PAUSE_MS` when 429s are frequent.
  */

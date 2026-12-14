@@ -1,0 +1,7 @@
+# actionlint 1.7.12 does not accept the documented concurrency key `queue`.
+# GitHub documents `queue: single | max`. `queue: max` cannot be combined with
+# `cancel-in-progress: true`. https://github.com/rhysd/actionlint/issues/657
+paths:
+  .github/workflows/build-deploy.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"'
