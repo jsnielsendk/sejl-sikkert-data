@@ -10,7 +10,7 @@ import {
   MAX_RETRY_BUDGET_MS,
   REQUEST_PAUSE_MS,
   RETRY_BASE_MS,
-} from '../config';
+} from '../config.ts';
 
 export type DmiResponse = {
   status: number;
