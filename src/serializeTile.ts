@@ -4,6 +4,7 @@
  * Current speed stays at 0.01 m/s.
  * Direction, for wind and current, is a whole degree inside [0, 360). 359.6 becomes 0, never 360.
  * Coordinates stay at 0.0001°. A wave cell, if one is ever written, uses whole degrees, 0.01 m and 0.1 s.
+ * Precipitation, when present, is millimetres per 3 hours at 0.1 mm. Older packages omit the field.
  * An empty cell stays {}. Numbers are emitted from toFixed text so JSON does not expand them.
  */
 
@@ -58,6 +59,11 @@ function emitSample(sample: ForecastSample): string {
   if (sample.wave) {
     parts.push(
       `"wave":{"directionDegrees":${roundDirectionText(sample.wave.directionDegrees)},"heightMeters":${emitRounded(sample.wave.heightMeters, 2, 'wave height')},"periodSeconds":${emitRounded(sample.wave.periodSeconds, 1, 'wave period')}}`,
+    );
+  }
+  if (sample.precipitation) {
+    parts.push(
+      `"precipitation":{"mmPer3h":${emitRounded(sample.precipitation.mmPer3h, 1, 'precipitation')}}`,
     );
   }
   return `{${parts.join(',')}}`;

@@ -1,11 +1,17 @@
 /**
- * Copied from jsnielsendk/sejl-sikkert-app@7dd41ec73ad5ed2e3b4738800a245dd2e37c890d
+ * Copied from jsnielsendk/sejl-sikkert-app@58056c45ebf0fd0af913325528f8a61fc6656402
  * Source: src/features/weather/dmi/convert.ts
  * forecastFromCoverage is the path the app uses for a DMI cube: hours on the
  * 3-hour lattice from +0 through +48, then strongestBoxGrid at 10 by 10.
+ * Wind cubes also attach total-precipitation as ForecastSample.precipitation.mmPer3h.
  * The published files replace attribution with the sentence required in this repo.
  */
 
+import {
+  mergePrecipitationIntoForecast,
+  precipitationFromCumulative,
+  type CumulativeGrid,
+} from './precipitation';
 import type { ForecastSample, NeutralForecast } from './types';
 import { assertNeutralForecast } from './validate';
 import { FORECAST_STEP_MS, strongestBoxGrid, type TimeVectorGrid } from './vectorGrid';
@@ -58,7 +64,7 @@ export function forecastFromCoverage(input: {
   const ordered = [...inWindow].sort((left, right) => left.time - right.time);
   const axes = axesLatLon(input.grid);
   const reader = sampleReader(input.grid, input.kind, axes.longitudeAt);
-  return forecastFromTimeGrid({
+  const forecast = forecastFromTimeGrid({
     regionId: input.regionId,
     model: input.model,
     modelRunAt: input.modelRunAt,
@@ -75,6 +81,112 @@ export function forecastFromCoverage(input: {
       bounds: input.bounds,
     }),
   });
+  if (!forecast || input.kind !== 'wind') {
+    return forecast;
+  }
+  try {
+    return attachPrecipitation(forecast, input.grid, axes, input.earliestMs);
+  } catch {
+    return forecast;
+  }
+}
+
+function attachPrecipitation(
+  forecast: NeutralForecast,
+  grid: CoverageGrid,
+  axes: ReturnType<typeof axesLatLon>,
+  startMs: number,
+): NeutralForecast {
+  const slab = grid.parameters['total-precipitation'];
+  if (!slab || forecast.geometry.kind !== 'grid') {
+    return forecast;
+  }
+  const nativeLat: number[][] = [];
+  const nativeLon: number[][] = [];
+  for (let y = 0; y < axes.yCount; y += 1) {
+    const latRow: number[] = [];
+    const lonRow: number[] = [];
+    for (let x = 0; x < axes.xCount; x += 1) {
+      latRow.push(axes.latitudeAt(y, x));
+      lonRow.push(axes.longitudeAt(y, x));
+    }
+    nativeLat.push(latRow);
+    nativeLon.push(lonRow);
+  }
+  const values = slab.map((plane) =>
+    plane.map((row) => row.map((value) => (typeof value === 'number' ? value : null))),
+  );
+  const aligned = {
+    times: forecast.timeAxis.slice(),
+    latitudes: forecast.geometry.latitudes.slice(),
+    longitudes: forecast.geometry.longitudes.slice(),
+    mmPer3h: forecast.timeAxis.map((time) =>
+      forecast.geometry.kind === 'grid'
+        ? forecast.geometry.latitudes.map((latitude) =>
+            forecast.geometry.kind === 'grid'
+              ? forecast.geometry.longitudes.map((longitude) =>
+                  mmAtNative(
+                    grid.times,
+                    values,
+                    nativeLat,
+                    nativeLon,
+                    startMs,
+                    time,
+                    latitude,
+                    longitude,
+                  ),
+                )
+              : [],
+          )
+        : [],
+    ),
+  };
+  const merged = mergePrecipitationIntoForecast(forecast, aligned);
+  try {
+    assertNeutralForecast(merged);
+    return merged;
+  } catch {
+    return forecast;
+  }
+}
+
+function mmAtNative(
+  times: readonly string[],
+  values: readonly (readonly (readonly (number | null)[])[])[],
+  nativeLat: readonly (readonly number[])[],
+  nativeLon: readonly (readonly number[])[],
+  startMs: number,
+  instant: string,
+  latitude: number,
+  longitude: number,
+): number | null {
+  let bestY = 0;
+  let bestX = 0;
+  let best = Number.POSITIVE_INFINITY;
+  nativeLat.forEach((row, y) => {
+    row.forEach((lat, x) => {
+      const lon = nativeLon[y]?.[x] ?? 0;
+      const distance = Math.hypot(lat - latitude, lon - longitude);
+      if (distance < best) {
+        best = distance;
+        bestY = y;
+        bestX = x;
+      }
+    });
+  });
+  const series: CumulativeGrid = {
+    times,
+    latitudes: [latitude],
+    longitudes: [longitude],
+    values: values.map((plane) => [[plane[bestY]?.[bestX] ?? null]]),
+  };
+  const precip = precipitationFromCumulative(series, startMs);
+  if (!precip) {
+    return null;
+  }
+  const time = precip.times.indexOf(instant);
+  const mm = time >= 0 ? (precip.mmPer3h[time]?.[0]?.[0] ?? null) : null;
+  return typeof mm === 'number' && Number.isFinite(mm) && mm >= 0 ? mm : null;
 }
 
 function axesLatLon(grid: CoverageGrid): {

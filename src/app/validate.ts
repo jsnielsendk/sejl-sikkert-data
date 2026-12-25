@@ -1,5 +1,5 @@
 /**
- * Copied from jsnielsendk/sejl-sikkert-app@aa67b261981f151cc7869945ec0bcfb0f8917719
+ * Copied from jsnielsendk/sejl-sikkert-app@58056c45ebf0fd0af913325528f8a61fc6656402
  * Source: src/weather/validate.ts
  */
 
@@ -11,6 +11,12 @@ function assertSample(sample: ForecastSample): void {
   }
   if (sample.current && sample.current.unit !== 'm/s' && sample.current.unit !== 'kn') {
     throw new Error('Current vector is missing a speed unit.');
+  }
+  if (sample.precipitation) {
+    const mm = sample.precipitation.mmPer3h;
+    if (typeof mm !== 'number' || !Number.isFinite(mm) || mm < 0) {
+      throw new Error('Precipitation must be a finite millimetre amount.');
+    }
   }
 }
 
