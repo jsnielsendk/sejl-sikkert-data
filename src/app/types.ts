@@ -1,5 +1,5 @@
 /**
- * Copied from jsnielsendk/sejl-sikkert-app@7dd41ec73ad5ed2e3b4738800a245dd2e37c890d
+ * Copied from jsnielsendk/sejl-sikkert-app@58056c45ebf0fd0af913325528f8a61fc6656402
  * Source: src/weather/types.ts
  */
 
@@ -26,10 +26,16 @@ export type WaveVector = {
   periodSeconds: number;
 };
 
+/** Precipitation for one 3-hour step. Missing on older wind and current packages. */
+export type PrecipitationSample = {
+  mmPer3h: number;
+};
+
 export type ForecastSample = {
   wind?: WindVector;
   current?: CurrentVector;
   wave?: WaveVector;
+  precipitation?: PrecipitationSample;
 };
 
 export type ForecastPoint = {

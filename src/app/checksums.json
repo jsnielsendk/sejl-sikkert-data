@@ -1,23 +1,25 @@
 {
   "appRepo": "jsnielsendk/sejl-sikkert-app",
-  "appCommit": "7dd41ec73ad5ed2e3b4738800a245dd2e37c890d",
+  "appCommit": "58056c45ebf0fd0af913325528f8a61fc6656402",
   "note": "files are sha256 of the original app sources at appCommit. excerpts are sha256 of the copies in this repo, which add a copy header and rewrite imports.",
   "files": {
-    "client.ts": "e5469b64bcb488dbf8e5f63ca13adaa9d93732a337032e4910937755c6174c2f",
-    "convert.ts": "33660b2ae068b546d03fffadc86f735ce5f3afc93b0662ffd78233f31e1407eb",
+    "client.ts": "5d8b57f142f989cd7480823a9894dc969ac9b44db3ec3a3e4aa2dff41f88599b",
+    "convert.ts": "f690f4ef70bbcefc0ff0fe56fe9bb5864272c460fac3132ab08090c7cbed90eb",
     "coverage.ts": "289dbb3fc5260eec05b5f55ae828af0db2925035a8a7bcc81a59bcaf4916b82c",
     "lambert.ts": "4b87dd40aeac939e60576b1b0cd898d756f4aa623a305e641363e1d989e2617c",
-    "types.ts": "196f2489f5b61543618fbb26c8d3d054db36a605ea527b9640bc27a32963b435",
-    "validate.ts": "5dff578afba2bb4acb1e415e73c8c86ab65b317e0f3258b9f41cb3303fb3adda",
-    "vectorGrid.ts": "452dbbce191480b4a9f7363cffe1851dbbe672b96d5c5b01e25789a6e040f2a2"
+    "precipitation.ts": "9482201051d49b87288ec256065fefaf1307d59f41d830e1621a96de4df3bba3",
+    "types.ts": "c19a65c83d75c118273b22180bf90509f0ae06bd27fbb0064a41c6b16d8fb705",
+    "validate.ts": "5b6033bb1684530aef91e33c3c1bd15c93fbb0ee0ee9add984b966bf87e8661c",
+    "vectorGrid.ts": "d7899212e3c8d5f99ffa180529d2423b276440eaaef5af4a607952de40edb664"
   },
   "excerpts": {
-    "client.ts": "a31b6199dcfabc14ede6cb325a7095d677385f0f82414d200c28e1b1ddab8189",
-    "convert.ts": "d4b631376e5b831f2f6bcec2e355cf38d8546a85898f12215c72ad91d6034fde",
+    "client.ts": "45e5f06c78a887ce550afcc605210954ec3eb8c0cb800faa3012e803f56757c4",
+    "convert.ts": "f66a59ea6778c8101297f0a39a71e6e8ed739b8070def080164baaebe6507f78",
     "coverage.ts": "6c2cc3679f17579c05f3e5cb8d1e3053a01668a0b3154c450c520d15bc7fd17a",
     "lambert.ts": "327d925f2c577bcc987e46a71c151d23f4d56006c020700d412965090451bfaa",
-    "types.ts": "e2e5d9ffba6188c7966a7fdaa73dea258770483143be7172cc5ada42a7777033",
-    "validate.ts": "6e65f3918ac38ae81b5b526a0e07ad7aea87ac755e54cb66abe46aec5ec62d67",
+    "precipitation.ts": "946ca29663d802e70e8cd4458d1309060184c4f215d11c07a685241803e07739",
+    "types.ts": "ca195b63c22d3b05a019c3a5e21f1864945b29424270e70a0145fc53784b7d13",
+    "validate.ts": "da56ebffea9cab24dacf115eed04fbee5b1b136dc01b6677cc00754493d8f60a",
     "vectorGrid.ts": "240a01b28865df934ddb485982b9741a399d8552e0e5c6355b67db6b39d947a2"
   }
 }

@@ -6,7 +6,7 @@
  */
 
 /** App commit whose original sources are hashed in src/app/checksums.json. */
-export const APP_COMMIT = '7dd41ec73ad5ed2e3b4738800a245dd2e37c890d';
+export const APP_COMMIT = '58056c45ebf0fd0af913325528f8a61fc6656402';
 
 export const DENMARK_BOUNDS = {
   west: 7.5,

@@ -1,5 +1,5 @@
 /**
- * Copied from jsnielsendk/sejl-sikkert-app@aa67b261981f151cc7869945ec0bcfb0f8917719
+ * Copied from jsnielsendk/sejl-sikkert-app@58056c45ebf0fd0af913325528f8a61fc6656402
  * Source: src/features/weather/dmi/client.ts
  * URL shape, forecast window and model-run selection match that commit.
  * This repo's request loop (serial pause, at most 3 attempts) lives in src/dmi/serial.ts.
@@ -17,10 +17,10 @@ export function formatUtc(date: Date): string {
  * datetime list and a PT3H stride both return 400, so one cube asks for the
  * whole interval and conversion keeps +0, +3, …, +48.
  */
-export function forecastWindow(now: Date): { start: Date; end: Date } {
+export function forecastWindow(now: Date, hours = 48): { start: Date; end: Date } {
   const start = new Date(now);
   start.setUTCMinutes(0, 0, 0);
-  const end = new Date(start.getTime() + 48 * 60 * 60 * 1000);
+  const end = new Date(start.getTime() + hours * 60 * 60 * 1000);
   return { start, end };
 }
 

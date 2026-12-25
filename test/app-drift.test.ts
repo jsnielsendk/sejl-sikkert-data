@@ -13,6 +13,7 @@ const APP_FILES = [
   'convert.ts',
   'coverage.ts',
   'lambert.ts',
+  'precipitation.ts',
   'types.ts',
   'validate.ts',
   'vectorGrid.ts',
