@@ -3,7 +3,9 @@
  * Source: src/features/weather/dmi/convert.ts
  * forecastFromCoverage is the path the app uses for a DMI cube: hours on the
  * 3-hour lattice from +0 through +48, then strongestBoxGrid at 10 by 10.
- * Wind cubes also attach total-precipitation as ForecastSample.precipitation.mmPer3h.
+ * Wind cubes also attach total-precipitation as ForecastSample.precipitation.mmPer3h
+ * and gust-wind-speed-10m as WindVector.gustSpeed. Gust packing follows
+ * jsnielsendk/sejl-sikkert-app@636e5f2efd630e252cb0b08319fa310ba8bee647 (PR #161, pending merge).
  * The published files replace attribution with the sentence required in this repo.
  */
 
@@ -84,10 +86,16 @@ export function forecastFromCoverage(input: {
   if (!forecast || input.kind !== 'wind') {
     return forecast;
   }
+  let packed = forecast;
   try {
-    return attachPrecipitation(forecast, input.grid, axes, input.earliestMs);
+    packed = attachPrecipitation(forecast, input.grid, axes, input.earliestMs);
   } catch {
-    return forecast;
+    packed = forecast;
+  }
+  try {
+    return attachGust(packed, input.grid, axes);
+  } catch {
+    return packed;
   }
 }
 
@@ -101,18 +109,7 @@ function attachPrecipitation(
   if (!slab || forecast.geometry.kind !== 'grid') {
     return forecast;
   }
-  const nativeLat: number[][] = [];
-  const nativeLon: number[][] = [];
-  for (let y = 0; y < axes.yCount; y += 1) {
-    const latRow: number[] = [];
-    const lonRow: number[] = [];
-    for (let x = 0; x < axes.xCount; x += 1) {
-      latRow.push(axes.latitudeAt(y, x));
-      lonRow.push(axes.longitudeAt(y, x));
-    }
-    nativeLat.push(latRow);
-    nativeLon.push(lonRow);
-  }
+  const { nativeLat, nativeLon } = nativeAxes(axes);
   const values = slab.map((plane) =>
     plane.map((row) => row.map((value) => (typeof value === 'number' ? value : null))),
   );
@@ -150,16 +147,12 @@ function attachPrecipitation(
   }
 }
 
-function mmAtNative(
-  times: readonly string[],
-  values: readonly (readonly (readonly (number | null)[])[])[],
+function nearestNativeCell(
   nativeLat: readonly (readonly number[])[],
   nativeLon: readonly (readonly number[])[],
-  startMs: number,
-  instant: string,
   latitude: number,
   longitude: number,
-): number | null {
+): { y: number; x: number } {
   let bestY = 0;
   let bestX = 0;
   let best = Number.POSITIVE_INFINITY;
@@ -174,6 +167,99 @@ function mmAtNative(
       }
     });
   });
+  return { y: bestY, x: bestX };
+}
+
+function nativeAxes(axes: ReturnType<typeof axesLatLon>): {
+  nativeLat: number[][];
+  nativeLon: number[][];
+} {
+  const nativeLat: number[][] = [];
+  const nativeLon: number[][] = [];
+  for (let y = 0; y < axes.yCount; y += 1) {
+    const latRow: number[] = [];
+    const lonRow: number[] = [];
+    for (let x = 0; x < axes.xCount; x += 1) {
+      latRow.push(axes.latitudeAt(y, x));
+      lonRow.push(axes.longitudeAt(y, x));
+    }
+    nativeLat.push(latRow);
+    nativeLon.push(lonRow);
+  }
+  return { nativeLat, nativeLon };
+}
+
+function attachGust(
+  forecast: NeutralForecast,
+  grid: CoverageGrid,
+  axes: ReturnType<typeof axesLatLon>,
+): NeutralForecast {
+  const slab = grid.parameters['gust-wind-speed-10m'];
+  if (!slab || forecast.geometry.kind !== 'grid') {
+    return forecast;
+  }
+  const { nativeLat, nativeLon } = nativeAxes(axes);
+  const samples = forecast.geometry.samples.map((step, time) => {
+    const instant = forecast.timeAxis[time] ?? '';
+    const gustTime = timeIndexNear(grid.times, Date.parse(instant));
+    return step.map((row, y) =>
+      row.map((sample, x) => {
+        if (!sample.wind || forecast.geometry.kind !== 'grid') {
+          return sample;
+        }
+        const latitude = forecast.geometry.latitudes[y] ?? 0;
+        const longitude = forecast.geometry.longitudes[x] ?? 0;
+        const cell = nearestNativeCell(nativeLat, nativeLon, latitude, longitude);
+        const gust = gustTime >= 0 ? (slab[gustTime]?.[cell.y]?.[cell.x] ?? null) : null;
+        if (typeof gust !== 'number' || !Number.isFinite(gust) || gust < 0) {
+          return sample;
+        }
+        return { ...sample, wind: { ...sample.wind, gustSpeed: gust } };
+      }),
+    );
+  });
+  const merged: NeutralForecast = {
+    ...forecast,
+    geometry: { ...forecast.geometry, samples },
+  };
+  try {
+    assertNeutralForecast(merged);
+    return merged;
+  } catch {
+    return forecast;
+  }
+}
+
+function timeIndexNear(times: readonly string[], targetMs: number, skewMs = 90_000): number {
+  let best = -1;
+  let bestSkew = Number.POSITIVE_INFINITY;
+  times.forEach((iso, index) => {
+    const parsed = Date.parse(iso);
+    if (Number.isNaN(parsed)) {
+      return;
+    }
+    const skew = Math.abs(parsed - targetMs);
+    if (skew <= skewMs && skew < bestSkew) {
+      best = index;
+      bestSkew = skew;
+    }
+  });
+  return best;
+}
+
+function mmAtNative(
+  times: readonly string[],
+  values: readonly (readonly (readonly (number | null)[])[])[],
+  nativeLat: readonly (readonly number[])[],
+  nativeLon: readonly (readonly number[])[],
+  startMs: number,
+  instant: string,
+  latitude: number,
+  longitude: number,
+): number | null {
+  const nearest = nearestNativeCell(nativeLat, nativeLon, latitude, longitude);
+  const bestY = nearest.y;
+  const bestX = nearest.x;
   const series: CumulativeGrid = {
     times,
     latitudes: [latitude],

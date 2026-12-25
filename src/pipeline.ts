@@ -407,6 +407,7 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
   async function loadWind(tile: Tile): Promise<NeutralForecast> {
     const run = await modelRun(HARMONIE_COLLECTION);
     const parameterSets = [
+      'wind-10m-u,wind-10m-v,total-precipitation,gust-wind-speed-10m',
       'wind-10m-u,wind-10m-v,total-precipitation',
       'wind-10m-u,wind-10m-v',
       'wind-speed-10m,wind-dir-10m',

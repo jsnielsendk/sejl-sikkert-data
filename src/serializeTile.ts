@@ -5,6 +5,7 @@
  * Direction, for wind and current, is a whole degree inside [0, 360). 359.6 becomes 0, never 360.
  * Coordinates stay at 0.0001°. A wave cell, if one is ever written, uses whole degrees, 0.01 m and 0.1 s.
  * Precipitation, when present, is millimetres per 3 hours at 0.1 mm. Older packages omit the field.
+ * Gust speed, when present, is 0.1 m/s inside the wind object. Older packages omit the field.
  * An empty cell stays {}. Numbers are emitted from toFixed text so JSON does not expand them.
  */
 
@@ -47,8 +48,12 @@ export function roundDirectionText(degrees: number): string {
 function emitSample(sample: ForecastSample): string {
   const parts: string[] = [];
   if (sample.wind) {
+    const gust =
+      sample.wind.gustSpeed !== undefined
+        ? `,"gustSpeed":${emitRounded(sample.wind.gustSpeed, 1, 'gust speed')}`
+        : '';
     parts.push(
-      `"wind":{"directionDegrees":${roundDirectionText(sample.wind.directionDegrees)},"speed":${emitCeiled(sample.wind.speed, 'wind speed')},"unit":${JSON.stringify(sample.wind.unit)}}`,
+      `"wind":{"directionDegrees":${roundDirectionText(sample.wind.directionDegrees)},"speed":${emitCeiled(sample.wind.speed, 'wind speed')},"unit":${JSON.stringify(sample.wind.unit)}${gust}}`,
     );
   }
   if (sample.current) {
