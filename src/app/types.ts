@@ -1,6 +1,8 @@
 /**
  * Copied from jsnielsendk/sejl-sikkert-app@58056c45ebf0fd0af913325528f8a61fc6656402
  * Source: src/weather/types.ts
+ * WindVector.gustSpeed follows jsnielsendk/sejl-sikkert-app@636e5f2efd630e252cb0b08319fa310ba8bee647
+ * (PR #161, pending merge).
  */
 
 export type SpeedUnit = 'm/s' | 'kn';
@@ -10,6 +12,8 @@ export type WindVector = {
   directionDegrees: number;
   speed: number;
   unit: SpeedUnit;
+  /** Gust speed in the same unit as `speed`. Missing on older wind packages. */
+  gustSpeed?: number;
 };
 
 /** Oceanographic current: direction is where the current goes TOWARD, degrees true. */

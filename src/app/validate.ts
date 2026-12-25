@@ -1,6 +1,8 @@
 /**
  * Copied from jsnielsendk/sejl-sikkert-app@58056c45ebf0fd0af913325528f8a61fc6656402
  * Source: src/weather/validate.ts
+ * Gust validation follows jsnielsendk/sejl-sikkert-app@636e5f2efd630e252cb0b08319fa310ba8bee647
+ * (PR #161, pending merge).
  */
 
 import type { ForecastSample, NeutralForecast } from './types';
@@ -8,6 +10,12 @@ import type { ForecastSample, NeutralForecast } from './types';
 function assertSample(sample: ForecastSample): void {
   if (sample.wind && sample.wind.unit !== 'm/s' && sample.wind.unit !== 'kn') {
     throw new Error('Wind vector is missing a speed unit.');
+  }
+  if (sample.wind && sample.wind.gustSpeed !== undefined) {
+    const gust = sample.wind.gustSpeed;
+    if (typeof gust !== 'number' || !Number.isFinite(gust) || gust < 0) {
+      throw new Error('Gust speed must be a finite number.');
+    }
   }
   if (sample.current && sample.current.unit !== 'm/s' && sample.current.unit !== 'kn') {
     throw new Error('Current vector is missing a speed unit.');
