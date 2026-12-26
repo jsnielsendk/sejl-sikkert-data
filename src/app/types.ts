@@ -3,6 +3,7 @@
  * Source: src/weather/types.ts
  * WindVector.gustSpeed follows jsnielsendk/sejl-sikkert-app@636e5f2efd630e252cb0b08319fa310ba8bee647
  * (PR #161, pending merge).
+ * ForecastSample.waterLevel is packed from DKSS sea-mean-deviation for Plus Fase 1c.
  */
 
 export type SpeedUnit = 'm/s' | 'kn';
@@ -40,6 +41,11 @@ export type ForecastSample = {
   current?: CurrentVector;
   wave?: WaveVector;
   precipitation?: PrecipitationSample;
+  /**
+   * Sea level relative to mean sea level, metres. Missing on older current packages.
+   * Null when the model has no value at that cell. Zero is a real water level.
+   */
+  waterLevel?: number | null;
 };
 
 export type ForecastPoint = {

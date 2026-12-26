@@ -6,6 +6,7 @@
  * Coordinates stay at 0.0001°. A wave cell, if one is ever written, uses whole degrees, 0.01 m and 0.1 s.
  * Precipitation, when present, is millimetres per 3 hours at 0.1 mm. Older packages omit the field.
  * Gust speed, when present, is 0.1 m/s inside the wind object. Older packages omit the field.
+ * Water level, when present, is metres relative to mean sea level at 0.01 m. Null stays null. Older packages omit the field.
  * An empty cell stays {}. Numbers are emitted from toFixed text so JSON does not expand them.
  */
 
@@ -70,6 +71,11 @@ function emitSample(sample: ForecastSample): string {
     parts.push(
       `"precipitation":{"mmPer3h":${emitRounded(sample.precipitation.mmPer3h, 1, 'precipitation')}}`,
     );
+  }
+  if (sample.waterLevel !== undefined) {
+    const level =
+      sample.waterLevel === null ? 'null' : emitRounded(sample.waterLevel, 2, 'water level');
+    parts.push(`"waterLevel":${level}`);
   }
   return `{${parts.join(',')}}`;
 }
