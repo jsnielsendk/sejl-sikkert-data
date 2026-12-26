@@ -36,6 +36,8 @@ export const PAGES_BASE_URL = 'https://jsnielsendk.github.io/sejl-sikkert-data/'
 
 export const PAGES_MANIFEST_URL = `${PAGES_BASE_URL}manifest.json`;
 
+export const PAGES_DIVE_MANIFEST_URL = `${PAGES_BASE_URL}dive/manifest.json`;
+
 /** Comma-separated tile ids whose DMI cubes must answer HTTP 429. Proof only. */
 export const FORCE_429_ENV = 'FORCE_DMI_429_TILES';
 
@@ -110,6 +112,44 @@ export function pauseMsFromEnv(env: NodeJS.ProcessEnv = process.env): number {
   const value = Number(raw);
   if (!Number.isFinite(value) || value < 0) {
     throw new Error(`${PAUSE_ENV} must be a non-negative number of milliseconds.`);
+  }
+  return value;
+}
+
+/**
+ * Total wall-clock budget for the dive phase. Weather tiles are fetched first;
+ * this cap stops further DMI dive calls so a slow or retrying dive phase cannot
+ * consume the 30 minute job timeout and block publishing ordinary weather tiles.
+ */
+export const DIVE_PHASE_MAX_MS = 10 * 60 * 1000;
+
+export const DIVE_PHASE_MAX_MS_ENV = 'DIVE_PHASE_MAX_MS';
+
+/** Stop further DMI dive fetches after this many consecutive dive-tile failures. */
+export const DIVE_MAX_CONSECUTIVE_FAILURES = 3;
+
+export const DIVE_MAX_CONSECUTIVE_FAILURES_ENV = 'DIVE_MAX_CONSECUTIVE_FAILURES';
+
+export function divePhaseMaxMsFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[DIVE_PHASE_MAX_MS_ENV];
+  if (raw === undefined || raw.trim() === '') {
+    return DIVE_PHASE_MAX_MS;
+  }
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error(`${DIVE_PHASE_MAX_MS_ENV} must be a non-negative number of milliseconds.`);
+  }
+  return value;
+}
+
+export function diveMaxConsecutiveFailuresFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[DIVE_MAX_CONSECUTIVE_FAILURES_ENV];
+  if (raw === undefined || raw.trim() === '') {
+    return DIVE_MAX_CONSECUTIVE_FAILURES;
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`${DIVE_MAX_CONSECUTIVE_FAILURES_ENV} must be an integer of at least 1.`);
   }
   return value;
 }

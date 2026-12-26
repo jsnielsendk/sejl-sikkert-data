@@ -1,6 +1,6 @@
 # sejl-sikkert-data
 
-`npm run build-data` henter DMI-vind (HARMONIE) og DMI-strøm (DKSS) for danske farvande og skriver kompakte JSON-filer i `out/`.
+`npm run build-data` henter DMI-vind (HARMONIE) og DMI-strøm (DKSS) for danske farvande og skriver kompakte JSON-filer i `out/`. Dykker-tilstand skriver desuden `out/dive/` med dybdestrøm og vandtemperatur. De filer ligger uden for `manifest.json`, så en slået-fra Dykker-tilstand stadig henter +0 B.
 
 Fliserne, omridset og gitteret står i `src/config.ts`: 20 fliser på ca. 100 km, der dækker Danmarks farvande. Hver flise bliver et 10×10-gitter pr. time. Den stærkeste vektor beholdes i hvert felt, og timerne er +0 til +48 i trin på 3 timer. Konverteringen er kopieret fra [sejl-sikkert-app](https://github.com/jsnielsendk/sejl-sikkert-app) ved commit `aa67b261981f151cc7869945ec0bcfb0f8917719`.
 
@@ -11,6 +11,14 @@ Tallene afrundes først, når flisen skrives: vindstyrke rundes op til hele m/s 
 Pausen mellem DMI-kald, også mellem flisernes cubes, er 2 sekunder. Sæt `DMI_PAUSE_MS` til et andet millisekundtal, hvis pausen skal ændres. Ved 429 og 5xx bruges `Retry-After`, når headeren er højst 120 sekunder. En længere header opgiver URL'en i stedet for at kappe ventetiden. Uden header venter kaldet eksponentielt fra 20 sekunder med jitter, højst 120 sekunder pr. ventetid og højst 6 minutter i alt for samme URL. Hvert forsøg skrives i loggen med status og ventetid.
 
 Én flise, vind eller strøm, kan fejle uden at stoppe bygget. Efter genforsøgene hentes den sidste gode udgave fra den publicerede Pages-version. Den genbrugte fil beholder sit eget `modelRunAt`. Manifestet får `reused: true` og `ageMs`, som er alderen af `modelRunAt` ved `generatedAt`. Findes der ingen tidligere fil, udelades flisen, og den står i `omitted` med årsag. Appen læser kun `tiles` og ignorerer de ekstra felter. Bygget fejler kun, når alle fliser fejler. Så skrives der ikke et manifest, og deploy kører ikke.
+
+## Dykker-tilstand
+
+Dykkerfliserne bruger samme 20-flisers gitter og samme 10×10-felter som vejrfliserne. Hver celle har de låste niveauer `surface`, `5m`, `10m` og `bottom`. Hvert niveau har `speed` i m/s, `directionDegrees` mod den retning vandet løber, og `waterTempC` i °C. `bottom` gemmer også `bottomDepthM`. Filerne ligger i `dive/<id>.json`, og oversigten ligger i `dive/manifest.json`. Telefonen kalder ikke DMI. Appen henter kun disse Pages-filer, når Dykker-tilstand er slået til.
+
+DMI navngiver dybdelag som parametre. `dkss_idw` har eksakte lag `current-5m-*`, `water-temperature-5m`, `current-10m-*` og `water-temperature-10m`. `dkss_nsbs` har ikke de lag: 4 m pakkes som `5m`, og 9 m pakkes som `10m`. `bottom` er det dybeste lag, hvor `u`, `v` og temperatur alle er gyldige. Stigen er overflade plus `[1, 3, 5, 8, 10, 14, 20, 25, 31, 41, 55, 75]` m for `dkss_idw` og `[4, 9, 15, 21, 31, 41, 55, 75, 113, 225, 525]` m for `dkss_nsbs`. DMI afviser en cube, når modeltrin gange parametre overstiger 1000, så dykkerkaldet deles i 12-timers vinduer. En midlertidig dykkerfejl genbruger den sidste `dive/`-fil eller udelader flisen. Vejrfliserne og `manifest.json` publiceres stadig.
+
+Dykkerfasen har et samlet tidsbudget `DIVE_PHASE_MAX_MS` (standard 10 minutter) og en afbryder efter `DIVE_MAX_CONSECUTIVE_FAILURES` fejl i træk (standard 3). Når budgettet er brugt, eller afbryderen er åben, hentes der ikke flere DMI-dykkercubes; resten genbruger de sidste `dive/`-filer. Et HTTP 200-svar uden de forventede dybdeparametre, med tomme `ranges` eller uden værdier tæller som fejl og overskriver ikke en tidligere god dykkerflise. Strømkomponenter og fart over 10 m/s behandles som manglende. En fejl i dykkerfasen, også ved skrivning af `dive/manifest.json`, stopper ikke publiceringen af vejrfliserne.
 
 `FORCE_DMI_429_TILES=r0c2` tvinger HTTP 429 på de navngivne flisers cubes, så genforsøg og genbrug kan bevises, uden at DMI selv svarer 429. Flere id'er adskilles med komma. Workflow-inputtet `force_429_tiles` sætter variablen og springer deploy over, så en beviskørsel ikke publiceres.
 
