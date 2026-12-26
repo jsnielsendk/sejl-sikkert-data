@@ -441,28 +441,27 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
       preferred === DKSS_IDW_COLLECTION
         ? [DKSS_IDW_COLLECTION, DKSS_NSBS_COLLECTION]
         : [DKSS_NSBS_COLLECTION];
+    const parameterSets = ['current-u,current-v,sea-mean-deviation', 'current-u,current-v'];
     let last: Error | null = null;
     for (const collection of collections) {
-      try {
-        const run = await modelRun(collection);
-        const grid = await loadCube({
-          collection,
-          instance: run.id,
-          bbox: crs84Bbox(tile.bbox),
-          parameters: 'current-u,current-v',
-          crs: 'crs84',
-          start: window.start,
-          end: window.end,
-        });
-        return toForecast(grid, 'current', tile, run, collection);
-      } catch (error) {
-        if (error instanceof DmiStatusError && isRetryableStatus(error.status)) {
-          throw new Error(`Current tile ${tile.id} failed: ${error.message}`);
-        }
-        last = error instanceof Error ? error : new Error(String(error));
-        const status = error instanceof DmiStatusError ? error.status : 0;
-        if (status === 404 || status === 400) {
-          continue;
+      for (const parameters of parameterSets) {
+        try {
+          const run = await modelRun(collection);
+          const grid = await loadCube({
+            collection,
+            instance: run.id,
+            bbox: crs84Bbox(tile.bbox),
+            parameters,
+            crs: 'crs84',
+            start: window.start,
+            end: window.end,
+          });
+          return toForecast(grid, 'current', tile, run, collection);
+        } catch (error) {
+          if (error instanceof DmiStatusError && isRetryableStatus(error.status)) {
+            throw new Error(`Current tile ${tile.id} failed: ${error.message}`);
+          }
+          last = error instanceof Error ? error : new Error(String(error));
         }
       }
     }

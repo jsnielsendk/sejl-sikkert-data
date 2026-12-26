@@ -6,6 +6,7 @@
  * Wind cubes also attach total-precipitation as ForecastSample.precipitation.mmPer3h
  * and gust-wind-speed-10m as WindVector.gustSpeed. Gust packing follows
  * jsnielsendk/sejl-sikkert-app@636e5f2efd630e252cb0b08319fa310ba8bee647 (PR #161, pending merge).
+ * Current cubes attach sea-mean-deviation as ForecastSample.waterLevel.
  * The published files replace attribution with the sentence required in this repo.
  */
 
@@ -83,7 +84,17 @@ export function forecastFromCoverage(input: {
       bounds: input.bounds,
     }),
   });
-  if (!forecast || input.kind !== 'wind') {
+  if (!forecast) {
+    return forecast;
+  }
+  if (input.kind === 'current') {
+    try {
+      return attachWaterLevel(forecast, input.grid, axes);
+    } catch {
+      return forecast;
+    }
+  }
+  if (input.kind !== 'wind') {
     return forecast;
   }
   let packed = forecast;
@@ -187,6 +198,62 @@ function nativeAxes(axes: ReturnType<typeof axesLatLon>): {
     nativeLon.push(lonRow);
   }
   return { nativeLat, nativeLon };
+}
+
+/** Inclusive physical range for Danish sea-mean-deviation, metres. */
+export const WATER_LEVEL_MIN_M = -5;
+export const WATER_LEVEL_MAX_M = 5;
+
+/** Finite metres in range, including 0. Missing, NaN, Infinity and outliers become null. */
+export function waterLevelMeters(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return null;
+  }
+  if (value < WATER_LEVEL_MIN_M || value > WATER_LEVEL_MAX_M) {
+    return null;
+  }
+  return value;
+}
+
+function attachWaterLevel(
+  forecast: NeutralForecast,
+  grid: CoverageGrid,
+  axes: ReturnType<typeof axesLatLon>,
+): NeutralForecast {
+  if (forecast.geometry.kind !== 'grid') {
+    return forecast;
+  }
+  const slab = grid.parameters['sea-mean-deviation'];
+  const { nativeLat, nativeLon } = nativeAxes(axes);
+  const samples = forecast.geometry.samples.map((step, time) => {
+    const instant = forecast.timeAxis[time] ?? '';
+    const levelTime = timeIndexNear(grid.times, Date.parse(instant));
+    return step.map((row, y) =>
+      row.map((sample, x) => {
+        if (!sample.current || forecast.geometry.kind !== 'grid') {
+          return sample;
+        }
+        if (!slab) {
+          return { ...sample, waterLevel: null };
+        }
+        const latitude = forecast.geometry.latitudes[y] ?? 0;
+        const longitude = forecast.geometry.longitudes[x] ?? 0;
+        const cell = nearestNativeCell(nativeLat, nativeLon, latitude, longitude);
+        const raw = levelTime >= 0 ? (slab[levelTime]?.[cell.y]?.[cell.x] ?? null) : null;
+        return { ...sample, waterLevel: waterLevelMeters(raw) };
+      }),
+    );
+  });
+  const merged: NeutralForecast = {
+    ...forecast,
+    geometry: { ...forecast.geometry, samples },
+  };
+  try {
+    assertNeutralForecast(merged);
+    return merged;
+  } catch {
+    return forecast;
+  }
 }
 
 function attachGust(

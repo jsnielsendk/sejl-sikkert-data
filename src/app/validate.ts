@@ -3,6 +3,7 @@
  * Source: src/weather/validate.ts
  * Gust validation follows jsnielsendk/sejl-sikkert-app@636e5f2efd630e252cb0b08319fa310ba8bee647
  * (PR #161, pending merge).
+ * Water-level validation accepts null and finite metres in [-5, 5].
  */
 
 import type { ForecastSample, NeutralForecast } from './types';
@@ -24,6 +25,12 @@ function assertSample(sample: ForecastSample): void {
     const mm = sample.precipitation.mmPer3h;
     if (typeof mm !== 'number' || !Number.isFinite(mm) || mm < 0) {
       throw new Error('Precipitation must be a finite millimetre amount.');
+    }
+  }
+  if (sample.waterLevel !== undefined && sample.waterLevel !== null) {
+    const level = sample.waterLevel;
+    if (typeof level !== 'number' || !Number.isFinite(level) || level < -5 || level > 5) {
+      throw new Error('Water level must be a finite metre amount.');
     }
   }
 }
