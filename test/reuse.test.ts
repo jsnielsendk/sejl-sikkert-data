@@ -130,7 +130,7 @@ describe('tile reuse', () => {
       pauseMs: 0,
       sleep: async () => undefined,
       http: (url) => {
-        if (url.includes('/cube')) {
+        if (url.includes('/cube') && !url.includes('water-temperature')) {
           cubes += 1;
           return Promise.resolve({
             status: 429,

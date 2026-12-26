@@ -36,6 +36,8 @@ export const PAGES_BASE_URL = 'https://jsnielsendk.github.io/sejl-sikkert-data/'
 
 export const PAGES_MANIFEST_URL = `${PAGES_BASE_URL}manifest.json`;
 
+export const PAGES_DIVE_MANIFEST_URL = `${PAGES_BASE_URL}dive/manifest.json`;
+
 /** Comma-separated tile ids whose DMI cubes must answer HTTP 429. Proof only. */
 export const FORCE_429_ENV = 'FORCE_DMI_429_TILES';
 

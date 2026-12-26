@@ -45,7 +45,20 @@ import {
   type DmiHttp,
   type FetchStats,
 } from './dmi/serial';
-import { createPublishedPrevious, type PreviousPages, type PublishedTile } from './previousPages';
+import { diveForecastFromCoverage, type DiveForecast } from './dive/convert';
+import {
+  DIVE_FORMAT_VERSION,
+  diveCubeParameterName,
+  mappingDocument,
+  splitForecastWindow,
+} from './dive/mapping';
+import { serializeDiveTile } from './dive/serialize';
+import {
+  createPublishedPrevious,
+  type PreviousPages,
+  type PublishedDiveTile,
+  type PublishedTile,
+} from './previousPages';
 import { serializeTile } from './serializeTile';
 
 export type ManifestTile = {
@@ -78,6 +91,38 @@ export type Manifest = {
   modelRuns: { kind: 'wind' | 'current'; model: string; modelRunAt: string }[];
   tiles: ManifestTile[];
   omitted: OmittedTile[];
+};
+
+export type DiveManifestTile = {
+  id: string;
+  kind: 'dive';
+  bbox: Tile['bbox'];
+  file: string;
+  bytes: number;
+  sha256: string;
+  model: string;
+  modelRunAt: string;
+  ageMs: number;
+  reused?: boolean;
+};
+
+export type DiveOmittedTile = {
+  id: string;
+  kind: 'dive';
+  reason: string;
+};
+
+export type DiveManifest = {
+  generatedAt: string;
+  formatVersion: string;
+  attribution: string;
+  license: string;
+  licenseUrl: string;
+  depthLevels: readonly ['surface', '5m', '10m', 'bottom'];
+  mapping: ReturnType<typeof mappingDocument>;
+  modelRuns: { kind: 'dive'; model: string; modelRunAt: string }[];
+  tiles: DiveManifestTile[];
+  omitted: DiveOmittedTile[];
 };
 
 export type BuildReport = {
@@ -291,16 +336,54 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
       const list = omitted.map((item) => `${item.kind}/${item.id}`).join(', ');
       throw new Error(`all tiles failed (${omitted.length}): ${list}`);
     }
+    const diveWritten: DiveDraftTile[] = [];
+    const diveOmitted: DiveOmittedTile[] = [];
+    for (const tile of tiles) {
+      forceCube = forced.has(tile.id);
+      try {
+        const forecast = await loadDive(tile);
+        diveWritten.push(await writeDiveTile(staging, tile, forecast));
+        log(`tile ${tile.id} dive=${forecast.model}`);
+      } catch (error) {
+        const reason = clip(error instanceof Error ? error.message : String(error));
+        log(`tile ${tile.id} dive failed: ${reason}`);
+        let saved: PublishedDiveTile | null = null;
+        try {
+          saved = previous.getDiveTile ? await previous.getDiveTile(tile.id) : null;
+        } catch (previousError) {
+          const message = previousError instanceof Error ? previousError.message : String(previousError);
+          log(`tile ${tile.id} dive previous unavailable: ${message}`);
+        }
+        if (saved) {
+          diveWritten.push(await writeReusedDive(staging, saved));
+          log(`tile ${tile.id} dive reused modelRunAt=${saved.modelRunAt}`);
+        } else {
+          diveOmitted.push({ id: tile.id, kind: 'dive', reason });
+          log(`tile ${tile.id} dive omitted: no previous tile`);
+        }
+      } finally {
+        forceCube = false;
+      }
+    }
     const manifest = manifestFor(written, omitted);
     const manifestJson = JSON.stringify(manifest);
     const indexHtml = pagesIndexHtml();
     await writeFile(path.join(staging, 'manifest.json'), manifestJson);
     await writeFile(path.join(staging, 'index.html'), indexHtml);
     await writeFile(path.join(staging, '.nojekyll'), '');
+    let diveManifestJson = '';
+    if (diveWritten.length > 0) {
+      const diveManifest = diveManifestFor(diveWritten, diveOmitted);
+      diveManifestJson = JSON.stringify(diveManifest);
+      await mkdir(path.join(staging, 'dive'), { recursive: true });
+      await writeFile(path.join(staging, 'dive', 'manifest.json'), diveManifestJson);
+    }
     await publishStaging(staging, resolved, backup);
     const bytes =
       manifest.tiles.reduce((sum, tile) => sum + tile.bytes, 0) +
+      diveWritten.reduce((sum, tile) => sum + tile.bytes, 0) +
       Buffer.byteLength(manifestJson) +
+      Buffer.byteLength(diveManifestJson) +
       Buffer.byteLength(indexHtml);
     return {
       calls: stats.calls,
@@ -467,9 +550,67 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
     }
     throw new Error(`Current tile ${tile.id} failed: ${last?.message ?? 'unknown error'}`);
   }
+
+  async function loadDive(tile: Tile): Promise<DiveForecast> {
+    const preferred = currentCollection(tile);
+    const collections =
+      preferred === DKSS_IDW_COLLECTION
+        ? [DKSS_IDW_COLLECTION, DKSS_NSBS_COLLECTION]
+        : [DKSS_NSBS_COLLECTION];
+    let last: Error | null = null;
+    for (const collection of collections) {
+      try {
+        const run = await modelRun(collection);
+        const parameters = diveCubeParameterName(collection);
+        const parts: CoverageGrid[] = [];
+        for (const chunk of splitForecastWindow(window.start, window.end)) {
+          parts.push(
+            await loadCube({
+              collection,
+              instance: run.id,
+              bbox: crs84Bbox(tile.bbox),
+              parameters,
+              crs: 'crs84',
+              start: chunk.start,
+              end: chunk.end,
+            }),
+          );
+        }
+        const grid = mergeCoverageGrids(parts);
+        if (!grid) {
+          throw new Error(`Dive tile ${tile.id} (${collection}) could not merge cubes`);
+        }
+        if (!gridHasSteps(grid, window.start)) {
+          throw new Error(`dive ${tile.id} (${collection}) is missing forecast steps`);
+        }
+        return diveForecastFromCoverage({
+          grid,
+          collection,
+          regionId: 'dk',
+          model: collection,
+          modelRunAt: run.modelRunAt,
+          fetchedAt: now.toISOString(),
+          earliestMs: window.start.getTime(),
+          latestMs: window.end.getTime(),
+          bounds: tile.bbox,
+          steps: expectedSteps(window.start),
+          license: DATA_LICENSE,
+          licenseUrl: DATA_LICENSE_URL,
+          attribution: DATA_ATTRIBUTION,
+        });
+      } catch (error) {
+        if (error instanceof DmiStatusError && isRetryableStatus(error.status)) {
+          throw new Error(`Dive tile ${tile.id} failed: ${error.message}`);
+        }
+        last = error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    throw new Error(`Dive tile ${tile.id} failed: ${last?.message ?? 'unknown error'}`);
+  }
 }
 
 type DraftTile = Omit<ManifestTile, 'ageMs'>;
+type DiveDraftTile = Omit<DiveManifestTile, 'ageMs'>;
 
 async function writeReused(staging: string, tile: PublishedTile): Promise<DraftTile> {
   await mkdir(path.join(staging, tile.kind), { recursive: true });
@@ -484,6 +625,39 @@ async function writeReused(staging: string, tile: PublishedTile): Promise<DraftT
     model: tile.model,
     modelRunAt: tile.modelRunAt,
     reused: true,
+  };
+}
+
+async function writeReusedDive(staging: string, tile: PublishedDiveTile): Promise<DiveDraftTile> {
+  await mkdir(path.join(staging, 'dive'), { recursive: true });
+  await writeFile(path.join(staging, 'dive', `${tile.id}.json`), tile.body);
+  return {
+    id: tile.id,
+    kind: 'dive',
+    bbox: tile.bbox,
+    file: tile.file,
+    bytes: tile.bytes,
+    sha256: tile.sha256,
+    model: tile.model,
+    modelRunAt: tile.modelRunAt,
+    reused: true,
+  };
+}
+
+async function writeDiveTile(staging: string, tile: Tile, forecast: DiveForecast): Promise<DiveDraftTile> {
+  const json = serializeDiveTile(forecast);
+  const file = path.posix.join('dive', `${tile.id}.json`);
+  await mkdir(path.join(staging, 'dive'), { recursive: true });
+  await writeFile(path.join(staging, 'dive', `${tile.id}.json`), json);
+  return {
+    id: tile.id,
+    kind: 'dive',
+    bbox: tile.bbox,
+    file,
+    bytes: Buffer.byteLength(json),
+    sha256: createHash('sha256').update(json).digest('hex'),
+    model: forecast.model,
+    modelRunAt: forecast.modelRunAt,
   };
 }
 
@@ -519,10 +693,42 @@ function pagesIndexHtml(): string {
 <body>
   <h1>sejl-sikkert-data</h1>
   <p>Kompakte vind- og strømfliser for danske farvande. Oversigten ligger i <a href="manifest.json">manifest.json</a>.</p>
+  <p>Dykkerfliser med dybdestrøm og vandtemperatur ligger i <a href="dive/manifest.json">dive/manifest.json</a>. De hentes kun, når Dykker-tilstand er slået til.</p>
   <p>${DATA_ATTRIBUTION}. Dataene er under <a href="${DATA_LICENSE_URL}">${DATA_LICENSE}</a>.</p>
 </body>
 </html>
 `;
+}
+
+function diveManifestFor(tiles: readonly DiveDraftTile[], omitted: readonly DiveOmittedTile[]): DiveManifest {
+  const generatedAt = formatUtc(new Date());
+  const generatedMs = Date.parse(generatedAt);
+  const aged: DiveManifestTile[] = tiles.map((tile) => ({
+    ...tile,
+    ageMs: generatedMs - Date.parse(tile.modelRunAt),
+  }));
+  const seen = new Set<string>();
+  const modelRuns: DiveManifest['modelRuns'] = [];
+  for (const tile of aged) {
+    const key = `${tile.model}|${tile.modelRunAt}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    modelRuns.push({ kind: 'dive', model: tile.model, modelRunAt: tile.modelRunAt });
+  }
+  return {
+    generatedAt,
+    formatVersion: DIVE_FORMAT_VERSION,
+    attribution: DATA_ATTRIBUTION,
+    license: DATA_LICENSE,
+    licenseUrl: DATA_LICENSE_URL,
+    depthLevels: ['surface', '5m', '10m', 'bottom'],
+    mapping: mappingDocument(),
+    modelRuns,
+    tiles: aged,
+    omitted: [...omitted],
+  };
 }
 
 function manifestFor(tiles: readonly DraftTile[], omitted: readonly OmittedTile[]): Manifest {

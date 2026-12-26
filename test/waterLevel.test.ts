@@ -374,7 +374,9 @@ describe('DKSS water-level fetch', () => {
       sleep: async () => undefined,
       pauseMs: 0,
     });
-    const idwCubes = transport.calls.filter((url) => url.includes('/cube') && url.includes('dkss_idw'));
+    const idwCubes = transport.calls.filter(
+      (url) => url.includes('/cube') && url.includes('dkss_idw') && url.includes('sea-mean-deviation'),
+    );
     expect(idwCubes.length).toBeGreaterThan(0);
     expect(idwCubes.every((url) => url.includes('current-u,current-v,sea-mean-deviation'))).toBe(true);
     expect(idwCubes).toHaveLength(1);
