@@ -30,6 +30,8 @@ import {
   DATA_LICENSE_URL,
   DKSS_IDW_COLLECTION,
   DKSS_NSBS_COLLECTION,
+  diveMaxConsecutiveFailuresFromEnv,
+  divePhaseMaxMsFromEnv,
   FORMAT_VERSION,
   forced429TileIds,
   HARMONIE_COLLECTION,
@@ -48,6 +50,7 @@ import {
 import { diveForecastFromCoverage, type DiveForecast } from './dive/convert';
 import {
   DIVE_FORMAT_VERSION,
+  assertDiveCoverage,
   diveCubeParameterName,
   mappingDocument,
   splitForecastWindow,
@@ -146,6 +149,12 @@ export type BuildOptions = {
   /** Overrides FORCE_DMI_429_TILES when set, including an empty set. */
   force429Tiles?: ReadonlySet<string>;
   log?: (line: string) => void;
+  /** Overrides DIVE_PHASE_MAX_MS. Tests use a short budget. */
+  divePhaseMaxMs?: number;
+  /** Overrides DIVE_MAX_CONSECUTIVE_FAILURES. */
+  diveMaxConsecutiveFailures?: number;
+  /** Clock for the dive-phase budget. Defaults to Date.now. */
+  nowMs?: () => number;
 };
 
 function defaultBuildLog(line: string): void {
@@ -336,47 +345,36 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
       const list = omitted.map((item) => `${item.kind}/${item.id}`).join(', ');
       throw new Error(`all tiles failed (${omitted.length}): ${list}`);
     }
-    const diveWritten: DiveDraftTile[] = [];
-    const diveOmitted: DiveOmittedTile[] = [];
-    for (const tile of tiles) {
-      forceCube = forced.has(tile.id);
-      try {
-        const forecast = await loadDive(tile);
-        diveWritten.push(await writeDiveTile(staging, tile, forecast));
-        log(`tile ${tile.id} dive=${forecast.model}`);
-      } catch (error) {
-        const reason = clip(error instanceof Error ? error.message : String(error));
-        log(`tile ${tile.id} dive failed: ${reason}`);
-        let saved: PublishedDiveTile | null = null;
-        try {
-          saved = previous.getDiveTile ? await previous.getDiveTile(tile.id) : null;
-        } catch (previousError) {
-          const message = previousError instanceof Error ? previousError.message : String(previousError);
-          log(`tile ${tile.id} dive previous unavailable: ${message}`);
-        }
-        if (saved) {
-          diveWritten.push(await writeReusedDive(staging, saved));
-          log(`tile ${tile.id} dive reused modelRunAt=${saved.modelRunAt}`);
-        } else {
-          diveOmitted.push({ id: tile.id, kind: 'dive', reason });
-          log(`tile ${tile.id} dive omitted: no previous tile`);
-        }
-      } finally {
-        forceCube = false;
-      }
-    }
     const manifest = manifestFor(written, omitted);
     const manifestJson = JSON.stringify(manifest);
     const indexHtml = pagesIndexHtml();
     await writeFile(path.join(staging, 'manifest.json'), manifestJson);
     await writeFile(path.join(staging, 'index.html'), indexHtml);
     await writeFile(path.join(staging, '.nojekyll'), '');
+    const diveWritten: DiveDraftTile[] = [];
     let diveManifestJson = '';
-    if (diveWritten.length > 0) {
-      const diveManifest = diveManifestFor(diveWritten, diveOmitted);
-      diveManifestJson = JSON.stringify(diveManifest);
-      await mkdir(path.join(staging, 'dive'), { recursive: true });
-      await writeFile(path.join(staging, 'dive', 'manifest.json'), diveManifestJson);
+    try {
+      diveManifestJson = await runDivePhase({
+        tiles,
+        staging,
+        previous,
+        log,
+        forced,
+        setForceCube: (value) => {
+          forceCube = value;
+        },
+        loadDive: (tile, assertCanFetch) => loadDive(tile, assertCanFetch),
+        nowMs: options.nowMs ?? Date.now,
+        divePhaseMaxMs: options.divePhaseMaxMs ?? divePhaseMaxMsFromEnv(),
+        diveMaxConsecutiveFailures:
+          options.diveMaxConsecutiveFailures ?? diveMaxConsecutiveFailuresFromEnv(),
+        diveWritten,
+      });
+    } catch (error) {
+      const reason = clip(error instanceof Error ? error.message : String(error));
+      log(`dive phase failed: ${reason}`);
+    } finally {
+      forceCube = false;
     }
     await publishStaging(staging, resolved, backup);
     const bytes =
@@ -551,7 +549,7 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
     throw new Error(`Current tile ${tile.id} failed: ${last?.message ?? 'unknown error'}`);
   }
 
-  async function loadDive(tile: Tile): Promise<DiveForecast> {
+  async function loadDive(tile: Tile, assertCanFetch: () => void): Promise<DiveForecast> {
     const preferred = currentCollection(tile);
     const collections =
       preferred === DKSS_IDW_COLLECTION
@@ -560,26 +558,29 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
     let last: Error | null = null;
     for (const collection of collections) {
       try {
+        assertCanFetch();
         const run = await modelRun(collection);
         const parameters = diveCubeParameterName(collection);
         const parts: CoverageGrid[] = [];
         for (const chunk of splitForecastWindow(window.start, window.end)) {
-          parts.push(
-            await loadCube({
-              collection,
-              instance: run.id,
-              bbox: crs84Bbox(tile.bbox),
-              parameters,
-              crs: 'crs84',
-              start: chunk.start,
-              end: chunk.end,
-            }),
-          );
+          assertCanFetch();
+          const part = await loadCube({
+            collection,
+            instance: run.id,
+            bbox: crs84Bbox(tile.bbox),
+            parameters,
+            crs: 'crs84',
+            start: chunk.start,
+            end: chunk.end,
+          });
+          assertDiveCoverage(part, collection);
+          parts.push(part);
         }
         const grid = mergeCoverageGrids(parts);
         if (!grid) {
           throw new Error(`Dive tile ${tile.id} (${collection}) could not merge cubes`);
         }
+        assertDiveCoverage(grid, collection);
         if (!gridHasSteps(grid, window.start)) {
           throw new Error(`dive ${tile.id} (${collection}) is missing forecast steps`);
         }
@@ -599,6 +600,9 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
           attribution: DATA_ATTRIBUTION,
         });
       } catch (error) {
+        if (error instanceof DivePhaseStopError) {
+          throw error;
+        }
         if (error instanceof DmiStatusError && isRetryableStatus(error.status)) {
           throw new Error(`Dive tile ${tile.id} failed: ${error.message}`);
         }
@@ -609,8 +613,129 @@ export async function buildDataset(options: BuildOptions): Promise<BuildReport> 
   }
 }
 
+class DivePhaseStopError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DivePhaseStopError';
+  }
+}
+
 type DraftTile = Omit<ManifestTile, 'ageMs'>;
 type DiveDraftTile = Omit<DiveManifestTile, 'ageMs'>;
+
+async function reuseOrOmitDive(input: {
+  staging: string;
+  tile: Tile;
+  reason: string;
+  previous: PreviousPages;
+  log: (line: string) => void;
+  diveWritten: DiveDraftTile[];
+  diveOmitted: DiveOmittedTile[];
+}): Promise<void> {
+  let saved: PublishedDiveTile | null = null;
+  try {
+    saved = input.previous.getDiveTile ? await input.previous.getDiveTile(input.tile.id) : null;
+  } catch (previousError) {
+    const message = previousError instanceof Error ? previousError.message : String(previousError);
+    input.log(`tile ${input.tile.id} dive previous unavailable: ${message}`);
+  }
+  if (saved) {
+    try {
+      input.diveWritten.push(await writeReusedDive(input.staging, saved));
+      input.log(`tile ${input.tile.id} dive reused modelRunAt=${saved.modelRunAt}`);
+      return;
+    } catch (writeError) {
+      const message = writeError instanceof Error ? writeError.message : String(writeError);
+      input.log(`tile ${input.tile.id} dive reuse write failed: ${message}`);
+    }
+  }
+  input.diveOmitted.push({ id: input.tile.id, kind: 'dive', reason: input.reason });
+  input.log(`tile ${input.tile.id} dive omitted: no previous tile`);
+}
+
+async function runDivePhase(input: {
+  tiles: readonly Tile[];
+  staging: string;
+  previous: PreviousPages;
+  log: (line: string) => void;
+  forced: ReadonlySet<string>;
+  setForceCube: (value: boolean) => void;
+  loadDive: (tile: Tile, assertCanFetch: () => void) => Promise<DiveForecast>;
+  nowMs: () => number;
+  divePhaseMaxMs: number;
+  diveMaxConsecutiveFailures: number;
+  diveWritten: DiveDraftTile[];
+}): Promise<string> {
+  const diveOmitted: DiveOmittedTile[] = [];
+  const diveStarted = input.nowMs();
+  let consecutiveFailures = 0;
+  let stopFetching: string | null = null;
+
+  const budgetExhausted = (): boolean => input.nowMs() - diveStarted >= input.divePhaseMaxMs;
+
+  const assertCanFetch = (): void => {
+    if (budgetExhausted()) {
+      throw new DivePhaseStopError('dive phase time budget exhausted');
+    }
+  };
+
+  for (const tile of input.tiles) {
+    if (!stopFetching && budgetExhausted()) {
+      stopFetching = 'dive phase time budget exhausted';
+      input.log(`dive phase stopped: ${stopFetching}`);
+    }
+    if (!stopFetching && consecutiveFailures >= input.diveMaxConsecutiveFailures) {
+      stopFetching = `dive circuit breaker open after ${input.diveMaxConsecutiveFailures} consecutive failures`;
+      input.log(`dive phase stopped: ${stopFetching}`);
+    }
+    if (stopFetching) {
+      await reuseOrOmitDive({
+        staging: input.staging,
+        tile,
+        reason: stopFetching,
+        previous: input.previous,
+        log: input.log,
+        diveWritten: input.diveWritten,
+        diveOmitted,
+      });
+      continue;
+    }
+    input.setForceCube(input.forced.has(tile.id));
+    try {
+      const forecast = await input.loadDive(tile, assertCanFetch);
+      input.diveWritten.push(await writeDiveTile(input.staging, tile, forecast));
+      consecutiveFailures = 0;
+      input.log(`tile ${tile.id} dive=${forecast.model}`);
+    } catch (error) {
+      const reason = clip(error instanceof Error ? error.message : String(error));
+      input.log(`tile ${tile.id} dive failed: ${reason}`);
+      consecutiveFailures += 1;
+      if (error instanceof DivePhaseStopError) {
+        stopFetching = error.message;
+      }
+      await reuseOrOmitDive({
+        staging: input.staging,
+        tile,
+        reason,
+        previous: input.previous,
+        log: input.log,
+        diveWritten: input.diveWritten,
+        diveOmitted,
+      });
+    } finally {
+      input.setForceCube(false);
+    }
+  }
+
+  if (input.diveWritten.length === 0) {
+    return '';
+  }
+  const diveManifest = diveManifestFor(input.diveWritten, diveOmitted);
+  const diveManifestJson = JSON.stringify(diveManifest);
+  await mkdir(path.join(input.staging, 'dive'), { recursive: true });
+  await writeFile(path.join(input.staging, 'dive', 'manifest.json'), diveManifestJson);
+  return diveManifestJson;
+}
 
 async function writeReused(staging: string, tile: PublishedTile): Promise<DraftTile> {
   await mkdir(path.join(staging, tile.kind), { recursive: true });

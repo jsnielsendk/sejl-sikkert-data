@@ -11,6 +11,7 @@ import { lambertInverse, normalizeDegrees } from '../app/lambert';
 import { FORECAST_STEP_MS, VISIBLE_AXIS_MAX } from '../app/vectorGrid';
 import type { Bbox } from '../config';
 import {
+  CURRENT_SPEED_MAX_MS,
   WATER_TEMP_MAX_C,
   WATER_TEMP_MIN_C,
   bottomLayers,
@@ -79,6 +80,28 @@ export function waterTempC(value: unknown): number | null {
   return temp;
 }
 
+/** Finite current component in [-CURRENT_SPEED_MAX_MS, CURRENT_SPEED_MAX_MS]. Fill values become null. */
+export function currentComponentMs(value: unknown): number | null {
+  const component = finiteNumber(value);
+  if (component === null || Math.abs(component) > CURRENT_SPEED_MAX_MS) {
+    return null;
+  }
+  return component;
+}
+
+/** Valid u/v pair whose magnitude is also within CURRENT_SPEED_MAX_MS. */
+export function currentUvMs(uValue: unknown, vValue: unknown): { u: number; v: number } | null {
+  const u = currentComponentMs(uValue);
+  const v = currentComponentMs(vValue);
+  if (u === null || v === null) {
+    return null;
+  }
+  if (Math.hypot(u, v) > CURRENT_SPEED_MAX_MS) {
+    return null;
+  }
+  return { u, v };
+}
+
 function readLayer(
   grid: CoverageGrid,
   layer: LayerParameters,
@@ -86,14 +109,16 @@ function readLayer(
   y: number,
   x: number,
 ): NativeSample | null {
-  const u = finiteNumber(grid.parameters[layer.u]?.[time]?.[y]?.[x]);
-  const v = finiteNumber(grid.parameters[layer.v]?.[time]?.[y]?.[x]);
-  if (u === null || v === null) {
+  const uv = currentUvMs(
+    grid.parameters[layer.u]?.[time]?.[y]?.[x],
+    grid.parameters[layer.v]?.[time]?.[y]?.[x],
+  );
+  if (!uv) {
     return null;
   }
   return {
-    u,
-    v,
+    u: uv.u,
+    v: uv.v,
     tempC: waterTempC(grid.parameters[layer.temp]?.[time]?.[y]?.[x]),
     depthM: layer.depthM,
   };
@@ -105,14 +130,13 @@ export function pickBottomLayer(
 ): BottomPick | null {
   let best: BottomPick | null = null;
   for (const layer of layers) {
-    const u = finiteNumber(layer.u);
-    const v = finiteNumber(layer.v);
+    const uv = currentUvMs(layer.u, layer.v);
     const tempC = waterTempC(layer.tempC);
-    if (u === null || v === null || tempC === null) {
+    if (!uv || tempC === null) {
       continue;
     }
     if (!best || layer.depthM >= best.depthM) {
-      best = { depthM: layer.depthM, u, v, tempC };
+      best = { depthM: layer.depthM, u: uv.u, v: uv.v, tempC };
     }
   }
   return best;

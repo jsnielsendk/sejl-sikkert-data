@@ -30,6 +30,12 @@ export const WATER_TEMP_MIN_C = -3;
 export const WATER_TEMP_MAX_C = 40;
 
 /**
+ * Inclusive plausibility bound for DKSS current components and speed, m/s.
+ * Fill values and sentinels above this become missing, like water-temperature outliers.
+ */
+export const CURRENT_SPEED_MAX_MS = 10;
+
+/**
  * Inner Danish waters. Includes the exact 5 m and 10 m layers plus enough
  * intermediate and deep rungs to pick a bottom without fetching all 52 layers.
  */
@@ -109,6 +115,37 @@ export function diveCubeParameters(collection: string): string[] {
 
 export function diveCubeParameterName(collection: string): string {
   return diveCubeParameters(collection).join(',');
+}
+
+function slabHasValues(slab: readonly (readonly (readonly (number | null)[])[])[] | undefined): boolean {
+  return Boolean(slab && slab.length > 0 && slab.some((time) => time.length > 0 && time.some((row) => row.length > 0)));
+}
+
+/**
+ * A HTTP 200 dive cube must contain every expected depth parameter with a
+ * non-empty values grid. All-null land cells are valid. Missing keys, empty
+ * ranges, or empty value arrays are not, and must not replace a previous tile.
+ */
+export function assertDiveCoverage(
+  grid: { times: readonly string[]; xs: readonly number[]; ys: readonly number[]; parameters: Record<string, (number | null)[][][]> },
+  collection: string,
+): void {
+  if (grid.times.length === 0 || grid.xs.length === 0 || grid.ys.length === 0) {
+    throw new Error(`Dive coverage for ${collection} has empty axes`);
+  }
+  const names = Object.keys(grid.parameters);
+  if (names.length === 0) {
+    throw new Error(`Dive coverage for ${collection} has empty ranges`);
+  }
+  const expected = diveCubeParameters(collection);
+  const missing = expected.filter((name) => grid.parameters[name] === undefined);
+  if (missing.length > 0) {
+    throw new Error(`Dive coverage for ${collection} is missing parameters ${missing.join(', ')}`);
+  }
+  const empty = expected.filter((name) => !slabHasValues(grid.parameters[name]));
+  if (empty.length > 0) {
+    throw new Error(`Dive coverage for ${collection} has zero valid data points (${empty.join(', ')})`);
+  }
 }
 
 export function mappingDocument(): {
